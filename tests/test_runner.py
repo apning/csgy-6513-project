@@ -200,6 +200,15 @@ def test_json_config_values_are_type_checked(tmp_path):
     assert runner.fingerprint("fuzzy_nn", {"k": 3.0}) == runner.fingerprint("fuzzy_nn", {"k": "3"})
 
 
+def test_compare_shows_no_ar_for_single_score_methods(tmp_path, capsys):
+    from semjoin import cli
+    for m in ("exact_norm", "fuzzy_nn"):
+        runner.run(m, "Galaxy", str(tmp_path), log=lambda *_: None)
+    cli.main(["compare", str(tmp_path / "exact_norm"), str(tmp_path / "fuzzy_nn"), "--ref", str(tmp_path / "fuzzy_nn")])
+    rows = {l.split()[0]: l.split() for l in capsys.readouterr().out.splitlines() if l.split()[:1] in (["exact_norm"], ["fuzzy_nn"])}
+    assert rows["exact_norm"][-2] == "n/a" and rows["fuzzy_nn"][-2].endswith("ref")
+
+
 def test_no_resume_sessions_replace_earlier_ones(tmp_path):
     for _ in range(2):
         s = runner.run(CRASHY, "Galaxy", str(tmp_path), run_name="n", resume=False, log=lambda *_: None)

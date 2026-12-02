@@ -327,6 +327,9 @@ The baselines get no special treatment, so a new method plugs in the same way:
   - for methods with scores, also a PR curve, average precision, and recall at AutoFJ's precision (the AutoFJ paper's
     "adjusted recall"). Two cases the paper leaves open: a method more precise than AutoFJ at every threshold gets its
     highest recall (not 0), and tasks where AutoFJ failed or output nothing are left out; both are listed.
+    Methods that give every pair the same score (the LLM join, exact_norm) get no AR: with one operating point the
+    paper's rule returns plain recall whatever the precision (the LLM join would show 0.740 at precision 0.474).
+    `semjoin compare` prints `n/a` for them (decision 11).
   - Precision of an empty output is 0 (macro precision over tasks with output is also given).
 - **AutoFJ's benchmark is many-to-one.** Also report every method after a "best target per source" filter, keeping
   ties. Methods that output many-to-many pairs (AU-Join) change a lot under it. Methods whose scores are all equal
@@ -508,6 +511,11 @@ that the implementation needed, each documented in its module and switchable whe
    - which column is the reference in each pair.
 10. **LLM join deviations** (section 3b). DECIDED (2026-12-02): all approved, with the format instructions
    strengthened (version 2).
+11. **How results are reported.** DECIDED (2026-12-02): the main number is F1 at each method's default settings,
+   with best F1 (threshold picked on the labels, an upper bound) next to it. Adjusted recall only for methods with
+   real scores (AutoFJ large, fuzzy_nn, AU-Join, both Auto-Join variants, DTT), labeled as the AutoFJ paper's metric
+   for comparing with that paper; AutoFJ small is the reference and shows its own recall. No AR for the LLM join and
+   exact_norm (section 2.5).
 
 ## Licenses
 

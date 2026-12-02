@@ -85,6 +85,8 @@ def _dispatch(a) -> int:
                 if a.ref:
                     if os.path.realpath(d) == os.path.realpath(a.ref):  # the reference: its own recall, not AR
                         s_["ar_ref"] = s_["aggregate"]["selected"]["macro_r"]
+                    elif not _has_scores(s_):  # one score for every pair: AR would just be its recall
+                        s_["ar_na"] = True
                     else:
                         arr = runner.adjusted_recall(d, a.ref)
                         s_["ar"], s_["ar_n"] = arr["macro_ar"], arr["n_tasks"]
@@ -130,11 +132,17 @@ def _print_summary(summ: dict) -> None:
               " stale (finished under other settings, counted as 0):", summ.get("stale"))
 
 
+def _has_scores(summ: dict) -> bool:
+    """True if any finished task's candidates have more than one distinct score (a PR curve with several points)."""
+    return any(t.get("has_scores") for t in summ["per_task"].values() if not t.get("failed"))
+
+
 def _print_compare(rows: list[tuple[str, dict]]) -> None:
     print("Macro averages over tasks. P/R/F1: pairs the method selected; F1bps: after best target per source; "
           "F1rec: the AutoFJ paper's per-source-value score; AP, bestF1: from all scores (best-target filter); "
           "AR: adjusted recall vs --ref (+n: tasks where the highest recall at the reference's precision or better "
-          "beat the paper's rule; [k] when it covers fewer tasks; the reference row shows its own R, marked 'ref')")
+          "beat the paper's rule; [k] when it covers fewer tasks; the reference row shows its own R, marked 'ref'; "
+          "n/a: every pair has the same score, so AR would equal plain recall whatever the precision)")
     hdr = (f"{'run':24s} {'tasks':>5s} {'P':>6s} {'R':>6s} {'F1':>6s} {'F1bps':>6s} {'F1rec':>6s} {'AP':>6s} "
            f"{'bestF1':>6s} {'AR':>9s} {'fail':>4s}")
     print(hdr)
@@ -146,6 +154,8 @@ def _print_compare(rows: list[tuple[str, dict]]) -> None:
         x, b, cv = ag["selected"], ag["selected_bps"], ag["curve_bps"]
         if "ar_ref" in s:
             ar = f"{s['ar_ref']:.3f}ref"
+        elif s.get("ar_na"):
+            ar = "n/a"
         elif "ar" in s:
             ar = f"{s['ar']:.3f}" + (f"+{s['ar_above']}" if s.get("ar_above") else "")
             if s.get("ar_n") is not None and s["ar_n"] != ag["n_tasks"]:
