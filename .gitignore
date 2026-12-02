@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+# run outputs and the LLM response cache
+results/
+.semjoin_cache/
+# downloaded/built third-party binaries and checkpoints (Auto-Join DLL is research-only licensed: never commit)
+external/
+*.dll
+*.jar
+*.sif
+*.ckpt
+*.safetensors
+# local scratch clones
+tmp_baseline_repos/
+# papers, course documents and notes kept locally only (not for a public repo)
+resources/
