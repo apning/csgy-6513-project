@@ -33,6 +33,9 @@ TASKS=${TASKS:-small}
 RUN_TAG=${RUN_TAG:-run}
 METHODS=${METHODS:-"llm_join dtt"}         # entries may be method:Task1,Task2 to override TASKS for that method
 RESUME_CHECK=${RESUME_CHECK:-0}            # 1 = afterwards, re-run llm_join on one task from the cache only
+SETS=${SETS:-}                             # settings for every method, comma-separated key=value, passed as --set
+SETARGS=()
+if [ -n "$SETS" ]; then IFS=, read -ra _kv <<< "$SETS"; for x in "${_kv[@]}"; do SETARGS+=(--set "$x"); done; fi
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-32768}
 GPU_MEM=${GPU_MEM:-0.80}               # leave room on the GPU for DTT's ByT5
 TASK_WORKERS=${TASK_WORKERS:-8}         # tasks in flight per method
@@ -50,7 +53,7 @@ flock -n 9 || { echo "[job] $OUT is in use by another job ($(tail -1 "$OUT/.gpu_
 echo "job ${SLURM_JOB_ID:-local} on $(hostname) since $(date -Is)" >> "$OUT/.gpu_job.lock"
 freeze_code
 rm -f "$OUT/.watchdog_off"
-echo "[job] $(date -Is) $(hostname) model=$MODEL tasks=$TASKS methods=$METHODS out=$OUT"
+echo "[job] $(date -Is) $(hostname) model=$MODEL tasks=$TASKS methods=$METHODS sets=${SETS:-none} out=$OUT"
 
 # GPU utilization log (Slurm keeps only the latest reading); the runner also summarizes it per method run
 GPU_UTIL_LOG="$SEMJOIN_LOGS/${SLURM_JOB_ID:-local}.gpu_util.csv"
@@ -162,7 +165,7 @@ for entry in $METHODS; do
   # new run tag must not replay another run's answers (its times would not be compute times)
   echo "=== job ${SLURM_JOB_ID:-local} $(date -Is) ===" >> "$OUT/$m.log"   # appended: earlier attempts stay
   SEMJOIN_LLM_CACHE="$(cache_for "$m")" \
-    semjoin run --method "$m" --tasks "$t" --out "$OUT" --workers "$TASK_WORKERS" >> "$OUT/$m.log" 2>&1 9>&- &
+    semjoin run --method "$m" --tasks "$t" --out "$OUT" --workers "$TASK_WORKERS" "${SETARGS[@]}" >> "$OUT/$m.log" 2>&1 9>&- &
   RUN_PIDS+=($!)
   if [ "$SEQUENTIAL" = 1 ]; then
     wait $! || FAIL=1

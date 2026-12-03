@@ -39,6 +39,11 @@ METHODS: dict[str, tuple[str | type, dict[str, Any]]] = {
         "semjoin.methods.embed:EmbedNNMatcher",
         {"model": f"Qwen/Qwen3-Embedding-{size.upper()}", "context": ctx, "rule": rule})
        for size in ("0.6b", "4b", "8b") for ctx in (False, True) for rule in ("top1", "ratio", "autofj")},
+    # _ent: entity type only (no column samples), both sides
+    **{f"qwen3emb_{size}_ent{'' if rule == 'top1' else '_' + rule}": (
+        "semjoin.methods.embed:EmbedNNMatcher",
+        {"model": f"Qwen/Qwen3-Embedding-{size.upper()}", "entity_type_only": True, "rule": rule})
+       for size in ("0.6b", "4b", "8b") for rule in ("top1", "ratio", "autofj")},
     # re-ranking the 8B context embedding's candidates (semjoin.methods.rerank): Qwen3-Reranker sizes, or the shared LLM
     **{f"qwen3rerank_{size}{'_ctx' if ctx else ''}": ("semjoin.methods.rerank:Qwen3RerankMatcher",
                                                      {"model": f"Qwen/Qwen3-Reranker-{size.upper()}", "context": ctx})

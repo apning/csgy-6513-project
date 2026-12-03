@@ -7,6 +7,8 @@ no instruction):
   * target value (the document): ``{body}``
 The instruction is the same in both variants; only ``body`` differs:
   * ``context=False``: body is the value itself;
+  * ``entity_type_only=True`` (and ``context=False``): ``Entity type: {entity_type}\nValue: {value}`` on both
+    sides (the context layout without the column samples; added 2026-12-03);
   * ``context=True``: body is the value with everything known about it, on BOTH sides::
 
         Entity type: {entity_type}
@@ -394,6 +396,7 @@ class EmbedNNMatcher(ValueMatcher):
     class Config:
         model: str = "Qwen/Qwen3-Embedding-0.6B"
         context: bool = False             # True: entity type + column samples on both sides
+        entity_type_only: bool = False    # entity type, no column samples, on both sides (when context is False)
         instruction: str = INSTRUCTION    # the same in both variants
         n_own_samples: int = 10           # samples from the value's own column (context only)
         n_other_samples: int = 10         # samples from the other column (context only)
@@ -425,11 +428,14 @@ class EmbedNNMatcher(ValueMatcher):
         if not source or not target:  # nothing to match: an empty result, as the other methods return
             return MatchResult([], {"model": c.model, "context": c.context, "rule": c.rule, "n_sources": len(source),
                                     "n_targets": len(target), "warnings": ["empty source or target column"]})
-        src_t, tgt_t, samples = build_texts(source, target, context=c.context, instruction=c.instruction,
-                                            entity_type=ctx.get("entity_type"), n_own=c.n_own_samples,
-                                            n_other=c.n_other_samples, seed=c.seed,
-                                            task_key=str(ctx.get("task") or ""))
-        meta: dict[str, Any] = {"model": c.model, "context": c.context, "instruction": c.instruction,
+        # entity type only = the context layout with no column samples ("Entity type: ...\nValue: ..."), both sides
+        use_ctx = c.context or c.entity_type_only
+        n_own, n_other = (c.n_own_samples, c.n_other_samples) if c.context else (0, 0)
+        src_t, tgt_t, samples = build_texts(source, target, context=use_ctx, instruction=c.instruction,
+                                            entity_type=ctx.get("entity_type"), n_own=n_own, n_other=n_other,
+                                            seed=c.seed, task_key=str(ctx.get("task") or ""))
+        meta: dict[str, Any] = {"model": c.model, "context": c.context, "entity_type_only": c.entity_type_only,
+                                "instruction": c.instruction,
                                 "example_source_text": src_t[0] if src_t else None,
                                 "example_target_text": tgt_t[0] if tgt_t else None, **samples}
         if self._encoder is not None:
@@ -474,8 +480,8 @@ class EmbedNNMatcher(ValueMatcher):
                 cache_put(key, {"S": S, "T": T, "ss": ss, "ts": ts, "cost": dict(meta["cost"]), "origin": origin})
         S_ref = None
         if c.rule == "autofj":  # the source values once more, written as reference values (module docstring)
-            ref_t = source_as_reference_texts(source, context=c.context, entity_type=ctx.get("entity_type"),
-                                              samples=samples, n_own=c.n_own_samples, n_other=c.n_other_samples)
+            ref_t = source_as_reference_texts(source, context=use_ctx, entity_type=ctx.get("entity_type"),
+                                              samples=samples, n_own=n_own, n_other=n_other)
             meta["example_source_as_reference_text"] = ref_t[0]
             if self._encoder is not None:
                 S_ref = self._encoder(ref_t)

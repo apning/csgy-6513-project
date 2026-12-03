@@ -415,3 +415,24 @@ def test_autofj_rule_uses_reference_form_distances():
     tops, _, full = E.nearest(S, T, 2, 10)
     old, _ = E.autofj_select([1 - c[0][1] for c in tops], full)
     assert len(old) < len(sel)
+
+
+def test_entity_type_only_texts_on_both_sides():
+    src, tgt = ["Andromeda (M31)", "LMC"], ["Andromeda Galaxy", "Large Magellanic Cloud", "Triangulum Galaxy"]
+    seen = []
+
+    def enc(texts):
+        seen.append(list(texts))
+        return trigram_encoder(texts)
+
+    for rule in ("top1", "autofj"):
+        seen.clear()
+        EmbedNNMatcher(EmbedNNMatcher.Config(entity_type_only=True, rule=rule), encoder=enc).match(
+            src, tgt, context={"task": "G", "entity_type": "Galaxy"})
+        assert seen[0][0] == f"Instruct: {E.INSTRUCTION}\nQuery:Entity type: Galaxy\nValue: Andromeda (M31)"
+        assert seen[1] == [f"Entity type: Galaxy\nValue: {t}" for t in tgt]
+        if rule == "autofj":  # the sources in reference form: same layout as the targets
+            assert seen[2] == [f"Entity type: Galaxy\nValue: {x}" for x in src]
+    from semjoin.registry import build
+    c = build("qwen3emb_8b_ent_autofj").config
+    assert c.entity_type_only and not c.context and c.rule == "autofj" and c.model == "Qwen/Qwen3-Embedding-8B"
