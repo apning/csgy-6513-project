@@ -15,7 +15,7 @@ source .venv/bin/activate                                                       
 Without uv: `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"` (Python 3.11+), then activate the same
 way. Extras: `.[llm]` for the LLM methods (OpenAI client + transformers, to talk to a vLLM server); DTT needs
 `.[llm,dtt]` (torch, transformers), its checkpoint, and a running LLM server too, because its examples are chosen by
-the LLM; `.[bdikit]` for the BDIKit adapter.
+the LLM; `.[embed]` for our embedding methods; `.[bdikit]` for the BDIKit adapter.
 
 Tests: `pytest -q -m "not slow"` (~30 s). Plain `pytest -q` also runs the slow tests; they skip tools that are not
 installed.
@@ -82,6 +82,9 @@ MODEL=Qwen/Qwen3.8-Flash-Next-FP8 sbatch -A <account> ../code/scripts/torch/setu
   or vLLM dies. It asks for B200s (`--constraint=b200`); without B200 access, pass another GPU type on the command
   line (e.g. `--constraint=h200`) with a matching `-A`.
 - `cpu_run.sbatch`: the CPU baselines, one crash-isolated process per task, one method at a time.
+- `embed_run.sbatch`: our embedding methods on one GPU (no LLM server): one process per model size, its 6 runs
+  one after another (default: all 18 runs).
+- `setup_env.sbatch` takes several space-separated models in `MODEL`; `MODELS_ONLY=1` only downloads them.
 
 Example (shared LLM Qwen3.8-Flash-Next, official FP8 build on 2 B200s):
 
@@ -93,6 +96,29 @@ MODEL=Qwen/Qwen3.8-Flash-Next-FP8 EXTRA_VLLM_ARGS=--language-model-only TASKS=al
 
 Runs resume: a finished task is skipped if its settings and model are unchanged, and every LLM answer is cached.
 `scripts/check_dtt_paper.py` checks the DTT checkpoint against the paper's web-table/spreadsheet numbers.
+
+## Our methods
+
+`semjoin.methods.embed` (`embed_nn`): embed every value with a Qwen3-Embedding model and output each source value's
+nearest target by cosine similarity; the top 5 candidates are kept with their scores. Two variants: no context (a
+generic instruction on the source side, as the model card recommends) and context (each value, on both sides, embedded
+together with the entity type and 10 sample values from each column). Three label-free rules for which matches are
+output: `top1` (the nearest target, no cutoff), `ratio` (the ratio test: nearest distance at most 0.8 x the second
+nearest) and `autofj` (AutoFJ's own threshold choice, precision target 0.9, with the embedding distance; tested
+against AutoFJ's code). Registered runs: `qwen3emb_<0.6b|4b|8b>[_ctx][_ratio|_autofj]` (18). Several runs in one
+process (`semjoin run --method a --method b ...`) load the model once, and runs with the same model and texts reuse
+the embeddings (the rules of a variant): the reusing run's cost record says so, and `semjoin compare --cost` marks its
+GPU-hours and dollars `*` = standalone (the reused GPU work added back). On torch: `scripts/torch/embed_run.sbatch` (weights first:
+`MODELS_ONLY=1 MODEL="Qwen/Qwen3-Embedding-0.6B Qwen/Qwen3-Embedding-4B Qwen/Qwen3-Embedding-8B" sbatch ... setup_env.sbatch`).
+
+`semjoin.methods.rerank`: a second stage on an embedding run's candidates (keep enough of them: `--set k=100` on the
+embedding run). `qwen3rerank_<0.6b|4b|8b>[_ctx]`: Qwen3-Reranker scores each (source, candidate) pair, P(yes), with
+its model card's exact format, on one GPU without a server; the best candidate is selected when P(yes) >= 0.5.
+`llm_rerank[_ctx]`: the shared LLM gets one multiple-choice prompt per source value (candidates lettered A, B, ...,
+one more letter for "none"; k <= 25), greedy; each candidate is scored by its letter's probability at the first answer
+token (the server must return k + 1 top logprobs: vLLM `--max-logprobs`). `--set candidates=<embedding run
+folder>` (default `embed-k100/qwen3emb_8b_ctx` under `$SEMJOIN_RESULTS`), `--set k=<n>` (default 20).
+`scripts/check_rerank_card.py` checks the reranker against its model cards' example.
 
 ## Adding your own method
 

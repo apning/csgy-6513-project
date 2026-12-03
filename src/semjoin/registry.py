@@ -32,6 +32,23 @@ METHODS: dict[str, tuple[str | type, dict[str, Any]]] = {
     "llm_join_block": ("semjoin.methods.llm_join:LLMJoinMatcher", {"variant": "block"}),
     "llm_join_pair": ("semjoin.methods.llm_join:LLMJoinMatcher", {"restart": "pair"}),
     "llm_join_tuple": ("semjoin.methods.llm_join:LLMJoinMatcher", {"variant": "tuple"}),
+    # our methods: Qwen3-Embedding nearest neighbour, without and with context (semjoin.methods.embed)
+    "embed_nn": ("semjoin.methods.embed:EmbedNNMatcher", {}),
+    # qwen3emb_<size>[_ctx][_ratio|_autofj]: model size, context or not, which matches are output (default top1)
+    **{f"qwen3emb_{size}{'_ctx' if ctx else ''}{'' if rule == 'top1' else '_' + rule}": (
+        "semjoin.methods.embed:EmbedNNMatcher",
+        {"model": f"Qwen/Qwen3-Embedding-{size.upper()}", "context": ctx, "rule": rule})
+       for size in ("0.6b", "4b", "8b") for ctx in (False, True) for rule in ("top1", "ratio", "autofj")},
+    # re-ranking the 8B context embedding's candidates (semjoin.methods.rerank): Qwen3-Reranker sizes, or the shared LLM
+    **{f"qwen3rerank_{size}{'_ctx' if ctx else ''}": ("semjoin.methods.rerank:Qwen3RerankMatcher",
+                                                     {"model": f"Qwen/Qwen3-Reranker-{size.upper()}", "context": ctx})
+       for size in ("0.6b", "4b", "8b") for ctx in (False, True)},
+    **{f"qwen3rerank_{size}_ent": ("semjoin.methods.rerank:Qwen3RerankMatcher",
+                                  {"model": f"Qwen/Qwen3-Reranker-{size.upper()}", "entity_type": True})
+       for size in ("0.6b", "4b", "8b")},  # _ent: entity type only, no column samples
+    "llm_rerank": ("semjoin.methods.rerank:LLMRerankMatcher", {}),
+    "llm_rerank_ent": ("semjoin.methods.rerank:LLMRerankMatcher", {"entity_type": True}),
+    "llm_rerank_ctx": ("semjoin.methods.rerank:LLMRerankMatcher", {"context": True}),
 }
 
 

@@ -23,6 +23,10 @@ dtt = [
     "torch>=2.4",
     "transformers>=4.44",
 ]
+embed = [                      # our embedding methods (Qwen3-Embedding)
+    "torch>=2.4",
+    "transformers>=4.51",      # Qwen3 support
+]
 bdikit = ["bdi-kit"]
 dev = ["pytest>=8"]
 

@@ -110,7 +110,9 @@ def _task_cost(used, clients, task, valid, res, isolated, context) -> dict[str, 
         "cpu_s": used["cpu_s"] if isolated else None,
         "peak_rss_mb": used["peak_rss_mb"] if isolated else None,
         "children_peak_rss_mb": used["children_peak_rss_mb"] if isolated else None,
-        "llm": llm, "cold": not (llm and llm["cached_calls"]),
+        # cold: wall_s is real compute time (no LLM answer from the cache, no embeddings reused from an earlier run)
+        "llm": llm, "cold": not (llm and llm["cached_calls"]) and not (isinstance(mcost, dict)
+                                                                     and mcost.get("embeddings_reused")),
         "problem": {"n_source": len(task.source), "n_target": len(task.target),
                     "n_pairs_possible": len(task.source) * len(task.target),
                     "n_candidates_scored": len(valid), "n_selected": sum(m.selected for m in valid)},

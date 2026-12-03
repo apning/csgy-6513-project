@@ -32,7 +32,9 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="run a method over benchmark tasks")
-    r.add_argument("--method", required=True, help="registered name or module:Class")
+    r.add_argument("--method", required=True, action="append",
+                   help="registered name or module:Class; repeat to run several methods one after another in this "
+                        "process (the embedding methods then reuse each other's embeddings)")
     r.add_argument("--tasks", default="all", help="all | small | comma-separated task names")
     r.add_argument("--out", default="results")
     r.add_argument("--run-name", default=None, help="results subfolder (default: method name)")
@@ -69,10 +71,17 @@ def _dispatch(a) -> int:
     if a.cmd == "run":
         overrides = json.load(open(a.config)) if a.config else {}
         overrides.update(_kv(a.set))
-        summ = runner.run(a.method, a.tasks, a.out, overrides, run_name=a.run_name, workers=a.workers,
-                          executor=a.executor, resume=not a.no_resume)
-        _print_summary(summ)
-        return 1 if summ["n_failed"] else 0
+        if len(a.method) > 1 and a.run_name:
+            raise ValueError("--run-name needs a single --method")
+        for m in a.method:  # a typo in the last method must not surface after the others have run
+            runner.fingerprint(m, overrides)
+        failed = False
+        for m in a.method:
+            summ = runner.run(m, a.tasks, a.out, overrides, run_name=a.run_name, workers=a.workers,
+                              executor=a.executor, resume=not a.no_resume)
+            _print_summary(summ)
+            failed |= bool(summ["n_failed"])
+        return 1 if failed else 0
     elif a.cmd == "score":
         summ = runner.summarize(a.run_dir)
         _print_summary(summ)
@@ -190,7 +199,11 @@ def _cost_line(c: dict) -> str:
     if llm:
         parts.append(f"LLM calls {llm['calls']}, tokens in/out {llm['prompt_tokens']}/{llm['completion_tokens']}")
     if not c.get("all_cold", True):
-        parts.append("SOME LLM ANSWERS FROM CACHE: times are not compute times")
+        parts.append("SOME WORK REUSED (LLM answers from the cache, or embeddings from an earlier run): times are "
+                     "not compute times")
+    es = c.get("estimates") or {}
+    if es.get("gpu_hours_standalone"):
+        parts.append(f"standalone GPU {_fmt(es['gpu_hours_standalone'], 2)} h (with the reused GPU work)")
     if se.get("co_running"):
         parts.append("OTHER METHODS RAN AT THE SAME TIME")
     return ", ".join(parts)
@@ -203,7 +216,8 @@ def _print_cost(rows: list[tuple[str, dict]]) -> None:
     cold: no answer came from the cache (times are real); cost: tasks with a cost record / tasks.
     Estimates (semjoin.cost.estimates): PFLOP = model FLOPs / 1e15 (2 x active parameters per token, attention over
     the context excluded); $comp = GPU-hours x GPU price + CPU time x CPU price; $api = the LLM tokens at the model's
-    hosted-API price."""
+    hosted-API price. gpu_h and $comp marked * are standalone: they include GPU work the run reused from an earlier
+    run (the embedding methods' rules share embeddings), so they say what the method costs on its own."""
     print(f"{'run':24s} {'run_m':>7s} {'wrk':>4s} {'cpu_m':>7s} {'peakMB':>7s} {'gpu_h':>6s} {'util%':>5s} "
           f"{'calls':>8s} {'tok_in(M)':>9s} {'tok_out(M)':>10s} {'PFLOP':>8s} {'$comp':>7s} {'$api':>7s} "
           f"{'cold':>4s} {'cost':>6s}  hardware")
@@ -220,11 +234,15 @@ def _print_cost(rows: list[tuple[str, dict]]) -> None:
         if se.get("co_running"):
             hw += " [shared with other methods]"
         wrk = ",".join(str(w) for w in se.get("workers") or []) or "-"
+        alone = es.get("gpu_hours_standalone") is not None
+        gh = _fmt(es["gpu_hours_standalone"], 2) + "*" if alone else _fmt(se.get('gpu_hours_allocated'), 2)
+        usd = (_fmt(es.get("usd_compute_standalone"), 2) + "*" if alone and es.get("usd_compute_standalone") is not None
+               else _fmt(es.get('usd_compute'), 2))
         print(f"{name:24s} {_fmt(se.get('wall_s'), 1, 60):>7s} {wrk:>4s} {_fmt(_cpu_s(c), 1, 60):>7s} "
-              f"{_fmt(c.get('max_task_peak_rss_mb'), 0):>7s} {_fmt(se.get('gpu_hours_allocated'), 2):>6s} "
+              f"{_fmt(c.get('max_task_peak_rss_mb'), 0):>7s} {gh:>6s} "
               f"{_fmt(se.get('gpu_mean_util_pct'), 0):>5s} {llm.get('calls', '-')!s:>8s} "
               f"{_fmt(llm.get('prompt_tokens'), 2, 1e6):>9s} {_fmt(llm.get('completion_tokens'), 2, 1e6):>10s} "
-              f"{_fmt(es.get('flops'), 2, 1e15):>8s} {_fmt(es.get('usd_compute'), 2):>7s} {_fmt(es.get('usd_api'), 2):>7s} "
+              f"{_fmt(es.get('flops'), 2, 1e15):>8s} {usd:>7s} {_fmt(es.get('usd_api'), 2):>7s} "
               f"{'yes' if c.get('all_cold', True) else 'NO':>4s} {str(c.get('n_tasks_with_cost')) + '/' + str(c.get('n_tasks')):>6s}  {hw}")
 
 

@@ -12,7 +12,12 @@ Per task (``<Task>/run.json["cost"]``), written by the runner for every method:
   cold              True when no LLM answer came from the cache, i.e. wall_s is real compute time
   problem           n_source, n_target, n_pairs_possible, n_candidates_scored, n_selected
   method            extra numbers the method reports itself in ``meta["cost"]`` (e.g. DTT's local model:
-                    prompts, input/output tokens, generate seconds, peak GPU memory)
+                    prompts, input/output tokens, generate seconds, peak GPU memory). A method that reused work an
+                    earlier run in the same process computed (the embedding methods share embeddings between their
+                    rules) sets ``embeddings_reused`` and ``reused_encode_seconds`` (seconds of the original work):
+                    the task then counts as not cold. ``model_first_load_seconds`` (with ``local_model_load_seconds``
+                    0 in every task of the run) means an earlier run loaded the model. The standalone cost
+                    (see reused_seconds) adds both back, so each run's standalone cost includes one model load
   context           executor and number of tasks run in parallel (wall times depend on it)
 
 The method's time is its run's own wall time (sessions below), not the sum of task times: tasks overlap.
@@ -316,6 +321,24 @@ def read_resources(run_dir: str) -> list[dict[str, Any]]:
     return out
 
 
+def reused_seconds(task_costs: dict[str, dict[str, Any]]) -> dict[str, float | None]:
+    """Work a run reused from earlier runs in the same process: the summed reused encode seconds of its tasks, plus the
+    model's load when no task of this run loaded it (counted once per run). Split by where it ran: GPU (device cuda)
+    and other (CPU, Apple MPS). None when nothing was reused."""
+    out = {"reused_gpu_seconds": 0.0, "reused_other_seconds": 0.0}
+    ms = [c.get("method") or {} for c in task_costs.values()]
+    def where(m):
+        return "reused_gpu_seconds" if str(m.get("device") or "").startswith("cuda") else "reused_other_seconds"
+    for m in ms:
+        if isinstance(m.get("reused_encode_seconds"), (int, float)):
+            out[where(m)] += m["reused_encode_seconds"]
+    loads = [m for m in ms if isinstance(m.get("model_first_load_seconds"), (int, float))]
+    if loads and not any((m.get("local_model_load_seconds") or 0) > 0 for m in ms):
+        m = max(loads, key=lambda m: m["model_first_load_seconds"])
+        out[where(m)] += m["model_first_load_seconds"]
+    return {k: (v or None) for k, v in out.items()}
+
+
 def aggregate(task_costs: dict[str, dict[str, Any]], sessions: list[dict[str, Any]], *, n_tasks: int | None = None,
               fingerprint: str | None = None) -> dict[str, Any]:
     """Totals for summary.json. The method's time is the run's own wall time (sessions), not the sum of task times:
@@ -334,7 +357,9 @@ def aggregate(task_costs: dict[str, dict[str, Any]], sessions: list[dict[str, An
     out = {"n_tasks": n_tasks, "n_tasks_with_cost": len(task_costs),
            "sum_task_wall_s": tot("wall_s"), "task_cpu_s": tot("cpu_s"),
            "max_task_peak_rss_mb": mx("peak_rss_mb"), "max_task_children_peak_rss_mb": mx("children_peak_rss_mb"),
-           "all_cold": all(c.get("cold", True) for c in task_costs.values()),
+           "all_cold": all(c.get("cold", True) and not (c.get("method") or {}).get("embeddings_reused")
+                           for c in task_costs.values()),
+           **reused_seconds(task_costs),
            "n_pairs_possible": tot("n_pairs_possible", "problem"),
            "n_candidates_scored": tot("n_candidates_scored", "problem")}
     if llm_tasks:
@@ -530,7 +555,19 @@ def estimates(task_costs: dict[str, dict[str, Any]], agg: dict[str, Any]) -> tup
                 usd_total += sum(cpu_known) / 3600 * cpu_price
             elif se_cpu is not None and not task_cpu_known:
                 usd_total += se_cpu / 3600 * cpu_price
-    totals = {"flops": s("flops"), "gpu_hours": gpu_h, "gpu_price_usd_per_hour": gpu_price,
+    # standalone: what the run would have cost without reusing work from an earlier run (its GPU seconds added back)
+    reused_h = (agg.get("reused_gpu_seconds") or 0.0) / 3600
+    gpu_h_alone = gpu_h + reused_h if reused_h else None
+    usd_alone = (usd_total + reused_h * gpu_price if reused_h and usd_total is not None and gpu_price is not None
+                 else None)
+    if reused_h:
+        notes.append(f"reused GPU work of an earlier run ({reused_h:.3f} GPU-h): standalone cost "
+                     f"{gpu_h_alone:.3f} GPU-h" + (f", ${usd_alone:.2f}" if usd_alone is not None else ""))
+    if agg.get("reused_other_seconds"):
+        notes.append(f"reused CPU/MPS work of an earlier run ({agg['reused_other_seconds']:.0f} s): not in any "
+                     "GPU-hours or dollar figure")
+    totals = {"flops": s("flops"), "gpu_hours": gpu_h, "gpu_hours_standalone": gpu_h_alone,
+              "usd_compute_standalone": usd_alone, "gpu_price_usd_per_hour": gpu_price,
               "cpu_price_usd_per_hour": cpu_price, "usd_compute": usd_total, "usd_api": s("usd_api"),
               "warnings": notes,
               "prices_checked": prices.get("checked"), "prices_source": prices.get("source"),
