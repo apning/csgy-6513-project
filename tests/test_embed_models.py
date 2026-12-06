@@ -444,3 +444,85 @@ def test_st_source_drops_a_processor_class_the_repo_cannot_load(tmp_path, monkey
     (snap / "preprocessor_config.json").unlink()
     (snap / "tokenizer_config.json").write_text('{"eos_token": "<eos>"}')
     assert ENC.st_source("org/m", "abc123") == ("org/m", None)
+
+
+# ---- loads and the process-wide default dtype (job 25852099) ----------------------------------------------------------
+def test_check_param_dtypes_rejects_a_mixed_model():
+    torch = pytest.importorskip("torch")
+    ok = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.LayerNorm(2)).to(torch.bfloat16)
+    ENC.check_param_dtypes(ok, "bfloat16")
+    mixed = torch.nn.Sequential(torch.nn.Linear(2, 2).to(torch.bfloat16), torch.nn.Linear(2, 2))
+    with pytest.raises(RuntimeError, match="not all bfloat16"):
+        ENC.check_param_dtypes(mixed, "bfloat16")
+
+
+def test_encoding_refuses_a_changed_default_dtype():
+    torch = pytest.importorskip("torch")
+    fwd = lambda inp, att: torch.ones(inp.shape[0], 3)  # noqa: E731
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with pytest.raises(RuntimeError, match="default dtype"):
+            ENC.run_batches([[1, 2], [3]], pad_id=0, device="cpu", forward=fwd, max_batch_tokens=64,
+                            max_batch_size=8)
+    finally:
+        torch.set_default_dtype(torch.float32)
+    out, st = ENC.run_batches([[1, 2], [3]], pad_id=0, device="cpu", forward=fwd, max_batch_tokens=64,
+                              max_batch_size=8)
+    assert out.shape == (2, 3)
+
+
+def test_a_forward_pass_waits_for_a_load():
+    torch = pytest.importorskip("torch")
+    seen = []
+    fwd = lambda inp, att: (seen.append(torch.get_default_dtype()), torch.ones(inp.shape[0], 3))[1]  # noqa: E731
+    started, release = threading.Event(), threading.Event()
+
+    def fake_load():  # what from_pretrained does, holding the lock as the encoders' loads do
+        with ENC.MODEL_LOCK:
+            torch.set_default_dtype(torch.bfloat16)
+            started.set()
+            release.wait(5)
+            torch.set_default_dtype(torch.float32)
+
+    t = threading.Thread(target=fake_load)
+    t.start()
+    started.wait(5)
+    r = threading.Thread(target=lambda: ENC.run_batches([[1]], pad_id=0, device="cpu", forward=fwd,
+                                                        max_batch_tokens=64, max_batch_size=8))
+    r.start()
+    r.join(0.3)
+    assert r.is_alive() and not seen  # blocked behind the load
+    release.set()
+    t.join()
+    r.join(5)
+    assert seen == [torch.float32]
+
+
+def test_prefetch_reads_the_weight_files(tmp_path, monkeypatch):
+    f = tmp_path / "model.safetensors"
+    f.write_bytes(b"x" * 1000)
+    monkeypatch.setattr(ENC, "weight_files", lambda m, r=None: [str(f)])
+    assert ENC.prefetch("any", chunk=64) == pytest.approx(1e-6)
+
+
+@pytest.mark.slow
+def test_real_parallel_loads_give_uniform_bf16_models():
+    """Loads in threads (as the GPU job's loader and job A's checks do) on cached small models: every parameter bf16
+    and the process default back at float32. Before MODEL_LOCK this failed on most tries (mixed float32 layers)."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("sentence_transformers")
+    from concurrent.futures import ThreadPoolExecutor
+
+    names = ["gtembert_base", "harrier_270m", "egemma2", "mbert_large", "qwen3emb_0.6b"]
+    specs = J.run_specs(names, "bfloat16")
+    if any(ENC.resolve_commit(s.model, s.revision) is None for s in specs):
+        pytest.skip("models not cached")
+    ENC.import_all()
+    for s in specs:
+        ENC.warm_up(s)
+    with ThreadPoolExecutor(len(specs)) as ex:
+        lds = list(ex.map(lambda s: ENC.load(s, "cpu"), specs))
+    for ld in lds:
+        mdl = ld.obj[1] if ld.spec.backend == "qwen3" else ld.obj
+        assert {p.dtype for p in mdl.parameters()} == {torch.bfloat16}, ld.spec.model
+    assert torch.get_default_dtype() == torch.float32

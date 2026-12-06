@@ -26,6 +26,61 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Sequence
 
 _ENC_LOCKS: dict[str, threading.Lock] = {}  # one encoding at a time per device (tasks may run in threads)
+# Model loads and forward passes never overlap, in any thread: transformers' from_pretrained sets torch's default
+# dtype for the whole process while it builds a model and restores it afterwards. Two loads at once left some layers
+# in float32 inside a bf16 model (job 25852099: "expected mat1 and mat2 to have the same dtype") and the process
+# default stuck at bf16; a forward pass during a load would make its new tensors in the load's dtype.
+MODEL_LOCK = threading.RLock()
+
+
+def check_default_dtype() -> None:
+    import torch
+
+    if torch.get_default_dtype() != torch.float32:
+        raise RuntimeError(f"torch's default dtype is {torch.get_default_dtype()}, not float32 (a model load in "
+                           "another thread?): stopping rather than encoding with it")
+
+
+def check_param_dtypes(module, dtype: str) -> None:
+    """Every floating-point parameter of ``module`` has ``dtype`` (what a load on its own gives for every model here).
+    Raises otherwise: a mixed model either fails or silently computes some layers in another precision."""
+    import collections
+
+    import torch
+
+    want = getattr(torch, dtype)
+    c = collections.Counter(p.dtype for p in module.parameters() if p.is_floating_point())
+    if set(c) - {want}:
+        raise RuntimeError(f"parameters not all {dtype} after loading: {dict((str(k), v) for k, v in c.items())}")
+
+
+def weight_files(model: str, revision: str | None = None) -> list[str]:
+    """The cached weight files of ``model`` (largest first), for prefetch."""
+    try:
+        from huggingface_hub import snapshot_download
+
+        d = snapshot_download(model, revision=revision, local_files_only=True)
+    except Exception:
+        return []
+    fs = [os.path.join(r, f) for r, _, names in os.walk(d) for f in names if f.endswith((".safetensors", ".bin"))]
+    return sorted(fs, key=lambda f: -os.path.getsize(f))
+
+
+def prefetch(model: str, revision: str | None = None, chunk: int = 64 << 20) -> float:
+    """Read ``model``'s weight files once (into the page cache) so a later load holding MODEL_LOCK is short. Only
+    reads files; needs no lock. Returns gigabytes read."""
+    n = 0
+    for f in weight_files(model, revision):
+        try:
+            with open(f, "rb", buffering=0) as fh:
+                while True:
+                    b = fh.read(chunk)
+                    if not b:
+                        break
+                    n += len(b)
+        except OSError:
+            pass
+    return n / 1e9
 
 
 @dataclass(frozen=True)
@@ -202,7 +257,8 @@ def run_batches(ids: list[list[int]], *, pad_id: int, device: str, forward: Call
             return inp.pin_memory().to(device, non_blocking=True), att.pin_memory().to(device, non_blocking=True)
         return inp.to(device), att.to(device)
 
-    with lock, torch.inference_mode():
+    with MODEL_LOCK, lock, torch.inference_mode():  # always MODEL_LOCK first (checks hold it around encodes)
+        check_default_dtype()
         t0 = time.time()
         pending = None  # (output tensor, its indices, its padded length): copied back after the next batch starts
 
@@ -272,7 +328,11 @@ def qwen3_load(model: str, device: str, dtype: str, revision: str | None = None)
     t0 = time.time()
     rkw = {"revision": revision} if revision else {}
     tok = AutoTokenizer.from_pretrained(model, padding_side="left", **rkw)
-    mdl = AutoModel.from_pretrained(model, **_dtype_kw(dtype), **rkw).to(device).eval()
+    with MODEL_LOCK:
+        check_default_dtype()
+        mdl = AutoModel.from_pretrained(model, **_dtype_kw(dtype), **rkw).to(device).eval()
+        check_default_dtype()
+    check_param_dtypes(mdl, dtype)
     n = sum(p.numel() for p in mdl.parameters())
     end_id = tok.convert_tokens_to_ids("<|endoftext|>")
     return tok, mdl, {"n_params": n, "n_params_no_embed": n - _embedding_params(mdl),
@@ -383,8 +443,12 @@ def st_load(model: str, device: str, dtype: str, revision: str | None = None, co
         kw["revision"] = revision
     if config_kwargs:
         kw["config_kwargs"] = {k: v for k, v in config_kwargs}
-    m = SentenceTransformer(src, device=device, local_files_only=bool(os.environ.get("HF_HUB_OFFLINE")), **kw)
+    with MODEL_LOCK:
+        check_default_dtype()
+        m = SentenceTransformer(src, device=device, local_files_only=bool(os.environ.get("HF_HUB_OFFLINE")), **kw)
+        check_default_dtype()
     m.eval()
+    check_param_dtypes(m, dtype)
     hf = st_hf_model(m)
     tok = st_tokenizer(m)
     n = sum(p.numel() for p in m.parameters())

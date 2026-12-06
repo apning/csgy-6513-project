@@ -282,9 +282,14 @@ def run_embed(runs: Sequence[str], tasks: Sequence[str], store: str, *, device: 
         ld.info["model_load_seconds"] = time.time() - t0
         return ld
 
-    # every load starts now, before the plan is built (the last in run order, normally the largest, first)
-    load_pool = ThreadPoolExecutor(max_workers=len(specs), thread_name_prefix="load")
-    futs: dict[ENC.EncoderSpec, Future] = {s: load_pool.submit(do_load, s) for s in reversed(specs)}
+    # Loads start now, before the plan is built, one at a time in run order (smallest model first): a load holds
+    # ENC.MODEL_LOCK (it changes torch's process-wide default dtype), so loads never overlap each other or a forward
+    # pass. A second thread reads the weight files ahead of the loader, so each load (and the GPU's wait) is short.
+    pre_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
+    for s in specs:
+        pre_pool.submit(ENC.prefetch, s.model, s.revision)
+    load_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="load")
+    futs: dict[ENC.EncoderSpec, Future] = {s: load_pool.submit(do_load, s) for s in specs}
     log("loading", models=[s.model for s in specs], seconds_since_start=round(time.time() - t_start, 1))
     pspecs, items = plan(runs, tasks, dtype=dtype)
     assert pspecs == specs, "plan and run_specs disagree on the encoders"
@@ -373,7 +378,8 @@ def run_embed(runs: Sequence[str], tasks: Sequence[str], store: str, *, device: 
             commit=info.get("commit"), n_params=info.get("n_params"))
         if checks:  # before any tokenizer thread uses this model's tokenizer
             try:
-                rep, vec = _run_checks(m.loaded)
+                with ENC.MODEL_LOCK:  # the reference code calls the model outside the encoders' lock
+                    rep, vec = _run_checks(m.loaded)
                 base = _save_checks(store, m.loaded, ENC.encoder_version(m.spec, versions=versions), rep, vec)
                 summary["checks"][m.spec.model] = rep["ok"]
                 log("checks", model=m.spec.model, ok=rep["ok"], saved=base,
@@ -463,6 +469,7 @@ def run_embed(runs: Sequence[str], tasks: Sequence[str], store: str, *, device: 
                 pass  # recorded by on_written
         writer.shutdown(wait=True)
         load_pool.shutdown(wait=False, cancel_futures=True)
+        pre_pool.shutdown(wait=False, cancel_futures=True)
     summary["wall_seconds"] = time.time() - t_start
     log("finished", written=summary["done"], encoded=summary["encoded"], failed=len(summary["failed"]),
         checks=summary["checks"], wall_seconds=round(summary["wall_seconds"], 1))
@@ -547,7 +554,8 @@ def checks_report(runs: Sequence[str], out_dir: str, *, device: str = "cpu", dty
         ld = None
         try:
             ld = futs[s].result()
-            rep, vec = _run_checks(ld)
+            with ENC.MODEL_LOCK:
+                rep, vec = _run_checks(ld)
             base = _save_checks(out_dir, ld, ENC.encoder_version(s, versions=versions), rep, vec)
             results[s.model] = {"ok": rep["ok"], "saved": base,
                                 "failed": [c["name"] for c in rep["checks"] if not c["ok"]],

@@ -1,8 +1,10 @@
 #!/bin/bash
 # GPU job: encode every text the embedding runs need into the embedding store (semjoin embed; semjoin.embed_job).
 # The GPU only encodes: rules, scoring and result files run later in CPU jobs (store_run.sbatch) that read the
-# store. One process: every model starts loading at once (the last in the runs files first), each model's checks run
-# on the GPU before its first entry, canary tasks first. Weights come from embed_prep.sbatch (never downloaded
+# store. One process: models load one at a time in run order (smallest first; a load must not overlap another load
+# or a forward pass, since transformers changes torch's process-wide default dtype while building a model), with
+# their weight files read ahead in a second thread; the GPU encodes each model as soon as it is loaded. Each model's
+# checks run on the GPU before its first entry, canary tasks first. Weights come from embed_prep.sbatch (never downloaded
 # here). Resumable: complete entries are skipped on resubmission (VALIDATE_EXISTING=1: existing entries are read in
 # full and broken ones re-encoded). Submit from the logs folder:
 #   cd $SCRATCH/semjoin/logs && RUNS="<runs file> ..." STORE=<dir> sbatch -A <account> ../code/scripts/torch/embed_store.sbatch
