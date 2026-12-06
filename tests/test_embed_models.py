@@ -420,3 +420,27 @@ def test_store_write_failures_stop_the_job(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="store writes in a row failed"):
         J.run_embed(["gtembert_base", "gtembert_base_ctx", "mbert_base_ctx"], TASKS, str(tmp_path), device="cpu",
                     loader=lambda s, d: FakeLoaded(s, d), echo=None)
+
+
+def test_st_source_drops_a_processor_class_the_repo_cannot_load(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    snap = tmp_path / "snap" / "abc123"
+    (snap / "1_Pooling").mkdir(parents=True)
+    (snap / "config.json").write_text('{"model_type": "gemma3_text"}')
+    (snap / "tokenizer.json").write_text("{}")
+    (snap / "tokenizer_config.json").write_text('{"processor_class": "Gemma3Processor", "eos_token": "<eos>"}')
+    monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache",
+                        lambda model, f, revision=None: str(snap / f))
+    src, note = ENC.st_source("org/m", "abc123", overlay_root=str(tmp_path / "ov"))
+    assert src != "org/m" and "processor_class" in note
+    assert json.load(open(os.path.join(src, "tokenizer_config.json"))) == {"eos_token": "<eos>"}
+    assert sorted(os.listdir(src)) == ["1_Pooling", "config.json", "tokenizer.json", "tokenizer_config.json"]
+    assert os.path.realpath(os.path.join(src, "tokenizer.json")) == os.path.realpath(snap / "tokenizer.json")
+    assert ENC.st_source("org/m", "abc123", overlay_root=str(tmp_path / "ov"))[0] == src  # rebuilt in place
+    # a repo that ships its processor files, or names no processor: loaded as it is
+    (snap / "preprocessor_config.json").write_text("{}")
+    assert ENC.st_source("org/m", "abc123") == ("org/m", None)
+    (snap / "preprocessor_config.json").unlink()
+    (snap / "tokenizer_config.json").write_text('{"eos_token": "<eos>"}')
+    assert ENC.st_source("org/m", "abc123") == ("org/m", None)

@@ -80,7 +80,8 @@ for MR in $MODELS; do
   python - "$M" "$R" <<'PY' || STOP=1
 import glob, json, os, sys
 from huggingface_hub import snapshot_download
-p = snapshot_download(sys.argv[1], revision=sys.argv[2], local_files_only=True)
+p = snapshot_download(sys.argv[1], revision=sys.argv[2], local_files_only=True,  # the same files as downloaded
+                      ignore_patterns=["onnx/*", "*.onnx", "openvino/*", "*.pth", "original/*"])
 idx = os.path.join(p, "model.safetensors.index.json")
 if os.path.exists(idx):
     need = set(json.load(open(idx))["weight_map"].values())

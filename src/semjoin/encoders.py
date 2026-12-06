@@ -112,7 +112,9 @@ def warm_up(spec: "EncoderSpec") -> None:
     rkw = {"revision": spec.revision} if spec.revision else {}
     for f in (lambda: AutoConfig.from_pretrained(spec.model, **rkw, **dict(spec.config_kwargs)),
               lambda: AutoTokenizer.from_pretrained(spec.model, **rkw),
-              lambda: AutoProcessor.from_pretrained(spec.model, **rkw) if spec.backend == "st" else None):
+              lambda: AutoProcessor.from_pretrained(st_source(spec.model, spec.revision)[0],
+                                                    **(rkw if st_source(spec.model, spec.revision)[1] is None else {}))
+              if spec.backend == "st" else None):
         try:
             f()
         except Exception:
@@ -330,6 +332,44 @@ def st_hf_model(m):
     raise ValueError("cannot find the Hugging Face model inside this sentence-transformers model")
 
 
+def st_source(model: str, revision: str | None = None, overlay_root: str | None = None) -> tuple[str, str | None]:
+    """(what sentence-transformers should load, a note or None). Normally the repo id. sentence-transformers loads
+    every model through ``AutoProcessor``, which follows ``processor_class`` in tokenizer_config.json; a text-only repo
+    that names a multimodal processor there but ships no processor files cannot load (Harrier-OSS-v1 27b:
+    ``Gemma3Processor``, no image-processor config; checked 2026-12-06). For such a model: a folder of links to the
+    cached snapshot, the same files, with only that key removed from tokenizer_config.json, so ``AutoProcessor``
+    returns the tokenizer itself (as for Harrier 270m). Weights, tokenizer.json and the pipeline are unchanged."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        tc = try_to_load_from_cache(model, "tokenizer_config.json", revision=revision)
+    except Exception:
+        return model, None
+    if not isinstance(tc, str):
+        return model, None
+    snap = os.path.dirname(tc)
+    tcfg = json.load(open(tc))
+    if "processor_class" not in tcfg or any(os.path.exists(os.path.join(snap, f)) for f in
+                                            ("preprocessor_config.json", "processor_config.json")):
+        return model, None
+    root = overlay_root or os.path.join(os.environ.get("TMPDIR") or "/tmp", "semjoin-st-overlay")
+    d = os.path.join(root, model.replace("/", "__"), os.path.basename(snap))
+    os.makedirs(d, exist_ok=True)
+    for name in os.listdir(snap):
+        if name == "tokenizer_config.json":
+            continue
+        link = os.path.join(d, name)
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(os.path.join(snap, name), link)
+    tmp = os.path.join(d, f"tokenizer_config.json.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        json.dump({k: v for k, v in tcfg.items() if k != "processor_class"}, f, indent=1)
+    os.replace(tmp, os.path.join(d, "tokenizer_config.json"))
+    return d, (f"loaded from {d}: the cached snapshot {os.path.basename(snap)} with processor_class "
+               f"{tcfg['processor_class']!r} removed from tokenizer_config.json (the repo has no processor files)")
+
+
 def st_load(model: str, device: str, dtype: str, revision: str | None = None, config_kwargs: tuple = ()):
     """(SentenceTransformer, info); info: n_params, n_params_no_embed, commit, load_seconds, st_max_seq_length,
     padding_side, pooling."""
@@ -338,11 +378,12 @@ def st_load(model: str, device: str, dtype: str, revision: str | None = None, co
 
     t0 = time.time()
     kw: dict[str, Any] = {"model_kwargs": _dtype_kw(dtype)}
-    if revision:
+    src, src_note = st_source(model, revision)
+    if revision and src == model:
         kw["revision"] = revision
     if config_kwargs:
         kw["config_kwargs"] = {k: v for k, v in config_kwargs}
-    m = SentenceTransformer(model, device=device, local_files_only=bool(os.environ.get("HF_HUB_OFFLINE")), **kw)
+    m = SentenceTransformer(src, device=device, local_files_only=bool(os.environ.get("HF_HUB_OFFLINE")), **kw)
     m.eval()
     hf = st_hf_model(m)
     tok = st_tokenizer(m)
@@ -352,7 +393,7 @@ def st_load(model: str, device: str, dtype: str, revision: str | None = None, co
     return m, {"n_params": n, "n_params_no_embed": n - _embedding_params(hf), "commit": resolve_commit(model, revision),
                "load_seconds": time.time() - t0, "st_max_seq_length": msl if isinstance(msl, int) else None,
                "padding_side": tok.padding_side or "right", "modules": pool,
-               "pad_id": tok.pad_token_id if tok.pad_token_id is not None else 0}
+               "pad_id": tok.pad_token_id if tok.pad_token_id is not None else 0, "source_note": src_note}
 
 
 def st_limit(spec_max_length: int, st_max_seq_length: int | None) -> int:
