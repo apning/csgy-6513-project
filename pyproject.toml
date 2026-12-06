@@ -23,9 +23,12 @@ dtt = [
     "torch>=2.4",
     "transformers>=4.44",
 ]
-embed = [                      # our embedding methods (Qwen3-Embedding)
+embed = [                      # our embedding methods (Qwen3-Embedding, Harrier, EmbeddingGemma 2, ModernBERT embedders)
     "torch>=2.4",
-    "transformers>=4.51",      # Qwen3 support
+    "transformers>=4.51",      # Qwen3 support (EmbeddingGemma 2 needs a version that has models/embedding_gemma2)
+    "sentence-transformers>=6.1",  # the other families load through their cards' sentence-transformers configs
+    "pillow",                  # EmbeddingGemma 2's processor needs these even when only text is embedded
+    "torchvision",
 ]
 bdikit = ["bdi-kit"]
 dev = ["pytest>=8"]

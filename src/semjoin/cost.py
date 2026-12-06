@@ -339,6 +339,46 @@ def reused_seconds(task_costs: dict[str, dict[str, Any]]) -> dict[str, float | N
     return {k: (v or None) for k, v in out.items()}
 
 
+# Input embedding tables of the Qwen3-Embedding models (vocab x hidden, from their config.json, 2026-12-06), for the
+# FLOPs-without-embeddings of runs recorded before the encoders reported it themselves.
+EMBEDDING_PARAMS: dict[str, int] = {
+    "Qwen/Qwen3-Embedding-0.6B": 151669 * 1024,
+    "Qwen/Qwen3-Embedding-4B": 151665 * 2560,
+    "Qwen/Qwen3-Embedding-8B": 151665 * 4096,
+}
+
+
+def encoding_totals(task_costs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The embedding methods' main cost, the same for every run however its embeddings were made (in this process,
+    reused from an earlier run in the process, or read from the embedding store): GPU-seconds of encoding (each task's
+    ``local_model_seconds``, which already holds a reused encoding's time and the AutoFJ rule's reference-form
+    encoding), FLOPs without the input embedding table, and the model load, reported apart (loads in a store job
+    ran while other models loaded, so they are not comparable with loads measured one at a time)."""
+    ms = [c.get("method") or {} for c in task_costs.values()]
+    enc = [m for m in ms if m.get("local_model") and isinstance(m.get("local_model_seconds"), (int, float))]
+    if not enc:
+        return {}
+    gpu = [m for m in enc if str(m.get("device") or "").startswith("cuda")]
+    fl = []
+    for m in enc:
+        if isinstance(m.get("local_model_flops_no_embed"), (int, float)):
+            fl.append(m["local_model_flops_no_embed"])
+        elif m.get("local_model") in EMBEDDING_PARAMS and m.get("local_model_params") and \
+                m.get("local_model_input_tokens"):
+            fl.append(2 * (m["local_model_params"] - EMBEDDING_PARAMS[m["local_model"]]) * m["local_model_input_tokens"])
+        else:
+            fl.append(None)
+    loads = [m.get("store_model_load_seconds") or m.get("model_first_load_seconds") for m in enc]
+    loads = [x for x in loads if isinstance(x, (int, float))]
+    names = sorted({m.get("gpu_name") for m in gpu} - {None})
+    return {"encode_gpu_seconds": sum(m["local_model_seconds"] for m in gpu) if gpu else None,
+            "encode_other_seconds": sum(m["local_model_seconds"] for m in enc if m not in gpu) or None,
+            "encode_flops_no_embed": sum(fl) if fl and all(x is not None for x in fl) else None,
+            "model_load_seconds": max(loads) if loads else None,
+            "model_load_concurrent": any(m.get("store_model_load_concurrent") for m in enc),
+            "encode_gpu_names": names, "from_store": any(m.get("from_store") for m in enc)}
+
+
 def aggregate(task_costs: dict[str, dict[str, Any]], sessions: list[dict[str, Any]], *, n_tasks: int | None = None,
               fingerprint: str | None = None) -> dict[str, Any]:
     """Totals for summary.json. The method's time is the run's own wall time (sessions), not the sum of task times:
@@ -359,7 +399,7 @@ def aggregate(task_costs: dict[str, dict[str, Any]], sessions: list[dict[str, An
            "max_task_peak_rss_mb": mx("peak_rss_mb"), "max_task_children_peak_rss_mb": mx("children_peak_rss_mb"),
            "all_cold": all(c.get("cold", True) and not (c.get("method") or {}).get("embeddings_reused")
                            for c in task_costs.values()),
-           **reused_seconds(task_costs),
+           **reused_seconds(task_costs), **encoding_totals(task_costs),
            "n_pairs_possible": tot("n_pairs_possible", "problem"),
            "n_candidates_scored": tot("n_candidates_scored", "problem")}
     if llm_tasks:
@@ -510,6 +550,10 @@ def estimates(task_costs: dict[str, dict[str, Any]], agg: dict[str, Any]) -> tup
     se = agg.get("sessions") or {}
     gpu_h = se.get("gpu_hours_allocated") or 0.0
     gpu_price = _gpu_price(se.get("gpu_models") or [], prices)
+    # a run that reads stored embeddings ran on CPUs: the encoding's GPU (in the task records) prices its GPU work
+    enc_price = _gpu_price(agg.get("encode_gpu_names") or [], prices)
+    if gpu_price is None and not se.get("gpu_models"):
+        gpu_price = enc_price
     cpu_price = (prices.get("cpu_hour") or {}).get("usd")
     fl = {n: task_flops(c) for n, c in task_costs.items()}
     total_fl = sum(f["flops"] or 0 for f in fl.values())
@@ -566,7 +610,10 @@ def estimates(task_costs: dict[str, dict[str, Any]], agg: dict[str, Any]) -> tup
     if agg.get("reused_other_seconds"):
         notes.append(f"reused CPU/MPS work of an earlier run ({agg['reused_other_seconds']:.0f} s): not in any "
                      "GPU-hours or dollar figure")
-    totals = {"flops": s("flops"), "gpu_hours": gpu_h, "gpu_hours_standalone": gpu_h_alone,
+    enc_s = agg.get("encode_gpu_seconds")
+    usd_encode = enc_s / 3600 * enc_price if enc_s and enc_price is not None else None
+    totals = {"flops": s("flops"), "gpu_hours": gpu_h,
+              "encode_gpu_seconds": enc_s, "usd_encode": usd_encode, "encode_gpu_price_usd_per_hour": enc_price, "gpu_hours_standalone": gpu_h_alone,
               "usd_compute_standalone": usd_alone, "gpu_price_usd_per_hour": gpu_price,
               "cpu_price_usd_per_hour": cpu_price, "usd_compute": usd_total, "usd_api": s("usd_api"),
               "warnings": notes,

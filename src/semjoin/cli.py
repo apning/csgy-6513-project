@@ -1,10 +1,11 @@
-"""Command line: ``semjoin run|score|compare|cost|methods|tasks``.
+"""Command line: ``semjoin run|embed|score|compare|cost|methods|tasks``.
 
 Examples:
   semjoin run --method fuzzy_nn --tasks small --out results
   semjoin run --method aujoin --tasks all --out results --workers 4 --executor process
   semjoin run --method mypkg.mymod:MyMatcher --tasks all --out results --run-name mine-v1
   semjoin compare results/*
+  semjoin embed --runs @runs.txt --tasks all --store $SCRATCH/semjoin/embstore --device cuda
 """
 from __future__ import annotations
 
@@ -44,6 +45,31 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--executor", choices=["thread", "process"], default="thread")
     r.add_argument("--no-resume", action="store_true", help="re-run tasks that already finished")
 
+    e = sub.add_parser("embed", help="encode the texts of embedding runs into an embedding store (GPU job), or "
+                                     "check / prepare one (semjoin.embed_job)")
+    e.add_argument("--runs", required=True, action="append",
+                   help="run names, comma-separated, or @file (one per line); repeatable; models are encoded in this "
+                        "order (smallest first; the last loads first)")
+    e.add_argument("--tasks", default="all", help="all | small | comma-separated task names")
+    e.add_argument("--store", default=None, help="embedding store directory")
+    e.add_argument("--device", default="cuda")
+    e.add_argument("--dtype", default="bfloat16", help="the runs' dtype (part of every key); float32 for --checks-dir")
+    e.add_argument("--allow-cpu", action="store_true", help="encode on a non-GPU device (tests only)")
+    e.add_argument("--no-checks", action="store_true", help="skip the model checks before each model's first entry")
+    e.add_argument("--validate-existing", action="store_true",
+                   help="read existing entries fully (values, norms) and re-encode broken ones (default: shape only)")
+    e.add_argument("--log", default=None, help="progress JSONL (default <store>/_progress/<job id>.jsonl)")
+    e.add_argument("--report", default=None, help="write the summary JSON here")
+    e.add_argument("--check-only", action="store_true", help="only report which entries are complete")
+    e.add_argument("--no-validate", action="store_true", help="with --check-only: look for completion records only")
+    e.add_argument("--wait", type=float, default=0, help="with --check-only: keep checking for this many seconds")
+    e.add_argument("--poll", type=float, default=60, help="with --wait: seconds between checks")
+    e.add_argument("--tokenize-report", default=None, metavar="JSON",
+                   help="tokenize every text (one model at a time, on --device) and write lengths and totals here")
+    e.add_argument("--checks-dir", default=None, help="run each model's checks on --device at --dtype, save them here")
+    e.add_argument("--compare-checks", nargs=2, default=None, metavar=("A_DIR", "B_DIR"),
+                   help="compare saved check vectors (e.g. CPU float32 vs <store>/_checks)")
+
     s = sub.add_parser("score", help="re-score a run folder and print its summary")
     s.add_argument("run_dir")
 
@@ -82,6 +108,13 @@ def _dispatch(a) -> int:
             _print_summary(summ)
             failed |= bool(summ["n_failed"])
         return 1 if failed else 0
+    elif a.cmd == "embed":
+        from . import embed_job
+
+        needs_store = not (a.tokenize_report or a.checks_dir or a.compare_checks)
+        if needs_store and not a.store:
+            raise ValueError("--store is required")
+        return embed_job.main_embed(a)
     elif a.cmd == "score":
         summ = runner.summarize(a.run_dir)
         _print_summary(summ)
@@ -105,6 +138,7 @@ def _dispatch(a) -> int:
         if a.cost:
             print()
             _print_cost(rows)
+            _print_encoding_cost(rows)
     elif a.cmd == "cost":
         _print_task_costs(runner.summarize(a.run_dir))
     elif a.cmd == "methods":
@@ -207,6 +241,26 @@ def _cost_line(c: dict) -> str:
     if se.get("co_running"):
         parts.append("OTHER METHODS RAN AT THE SAME TIME")
     return ", ".join(parts)
+
+
+def _print_encoding_cost(rows: list[tuple[str, dict]]) -> None:
+    """The embedding methods' main cost, comparable across runs however the embeddings were made (semjoin.cost
+    encoding_totals): enc_gpu_s = GPU-seconds of encoding, $enc = those at the GPU price, PFLOP_ne = FLOPs without the
+    input embedding table / 1e15, load_s = the model load (marked ~ when measured while other models loaded)."""
+    em = [(n, s) for n, s in rows if (s.get("cost") or {}).get("encode_gpu_seconds") is not None
+          or (s.get("cost") or {}).get("encode_other_seconds") is not None]
+    if not em:
+        return
+    print(f"\n{'run (embedding)':24s} {'enc_gpu_s':>9s} {'$enc':>7s} {'PFLOP_ne':>9s} {'load_s':>7s}  source")
+    for name, s in em:
+        c = s["cost"]
+        es = c.get("estimates") or {}
+        fl = c.get("encode_flops_no_embed")
+        ld = c.get("model_load_seconds")
+        print(f"{name:24s} {_fmt(c.get('encode_gpu_seconds'), 1):>9s} {_fmt(es.get('usd_encode'), 2):>7s} "
+              f"{_fmt(fl / 1e15 if fl else None, 1):>9s} "
+              f"{(_fmt(ld, 0) + ('~' if c.get('model_load_concurrent') else '')) if ld is not None else '-':>7s}  "
+              f"{'store' if c.get('from_store') else 'in process'}")
 
 
 def _print_cost(rows: list[tuple[str, dict]]) -> None:

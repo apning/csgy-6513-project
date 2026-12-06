@@ -16,6 +16,40 @@ from typing import Any
 
 from .types import ValueMatcher
 
+# Embedding families beyond Qwen3-Embedding (semjoin.methods.embed): model, pinned Hugging Face commit, the card's text
+# formats and length limit. Checked against the model cards and the repos' sentence-transformers configs 2026-12-06.
+_HARRIER_Q = "Instruct: {instruction}\nQuery: {body}"   # Harrier's card: a space after "Query:" (Qwen3's has none)
+_EGEMMA2 = {"backend": "st", "model": "google/embeddinggemma-2", "revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+            "st_config_kwargs": {"vision_config": None, "audio_config": None}, "max_length": 8192}  # text encoder only
+_FAMILIES: dict[str, dict[str, Any]] = {
+    "harrier_270m": {"backend": "st", "model": "microsoft/harrier-oss-v1-270m",
+                     "revision": "31de22b673913c7d658c0f03f792d77c2dcf8ebd", "query_format": _HARRIER_Q,
+                     "max_length": 32768},
+    "harrier_0.6b": {"backend": "st", "model": "microsoft/harrier-oss-v1-0.6b",
+                     "revision": "f9b9dc8d367d443f2479d27aa5d8d2850c0774ee", "query_format": _HARRIER_Q,
+                     "max_length": 32768},
+    "harrier_27b": {"backend": "st", "model": "microsoft/harrier-oss-v1-27b",
+                    "revision": "0c0fc62f6d8af9e8604cb818c412301b103a0093", "query_format": _HARRIER_Q,
+                    "max_length": 32768},
+    # EmbeddingGemma 2: fixed prefixes (no free instruction); the retrieval pair, and the symmetric similarity prefix
+    "egemma2": {**_EGEMMA2, "query_format": "task: search result | query: {body}",
+                "doc_format": "title: none | text: {body}"},
+    "egemma2sym": {**_EGEMMA2, "query_format": "task: sentence similarity | query: {body}",
+                   "doc_format": "task: sentence similarity | query: {body}"},
+    # ModernBERT embedders (ModernBERT itself is a masked-language model): Nomic base, LightOn large, Alibaba gte base
+    "mbert_base": {"backend": "st", "model": "nomic-ai/modernbert-embed-base",
+                   "revision": "d556a88e332558790b210f7bdbe87da2fa94a8d8", "query_format": "search_query: {body}",
+                   "doc_format": "search_document: {body}", "max_length": 8192},
+    "mbert_large": {"backend": "st", "model": "lightonai/modernbert-embed-large",
+                    "revision": "95a19bff4963b66d3c14fd4a20d147ebb4aaccfc", "query_format": "search_query: {body}",
+                    "doc_format": "search_document: {body}", "max_length": 8192},
+    "gtembert_base": {"backend": "st", "model": "Alibaba-NLP/gte-modernbert-base",
+                      "revision": "e7f32e3c00f91d699e8c43b53106206bcc72bb22", "query_format": "{body}",
+                      "doc_format": "{body}", "max_length": 8192},
+}
+_VARIANTS = {"": {}, "_ent": {"entity_type_only": True}, "_ctx": {"context": True}}
+_RULES = {"": {}, "_ratio": {"rule": "ratio"}, "_autofj": {"rule": "autofj"}, "_k100": {"k": 100}}
+
 # name -> (import path "module:Class" or the class itself, preset overrides applied before user overrides)
 METHODS: dict[str, tuple[str | type, dict[str, Any]]] = {
     # simple floors
@@ -44,6 +78,13 @@ METHODS: dict[str, tuple[str | type, dict[str, Any]]] = {
         "semjoin.methods.embed:EmbedNNMatcher",
         {"model": f"Qwen/Qwen3-Embedding-{size.upper()}", "entity_type_only": True, "rule": rule})
        for size in ("0.6b", "4b", "8b") for rule in ("top1", "ratio", "autofj")},
+    # _k100: top1 keeping 100 candidates (recall at k, re-ranker candidates), its own run so it reuses the embeddings
+    **{f"qwen3emb_{size}{var}_k100": ("semjoin.methods.embed:EmbedNNMatcher",
+                                      {"model": f"Qwen/Qwen3-Embedding-{size.upper()}", **opts, "k": 100})
+       for size in ("0.6b", "4b", "8b") for var, opts in _VARIANTS.items()},
+    # other embedding families (semjoin-embed-models, 2026-12-06): <family>[_ent|_ctx][_ratio|_autofj|_k100]
+    **{f"{fam}{var}{rule}": ("semjoin.methods.embed:EmbedNNMatcher", {**preset, **opts, **ropts})
+       for fam, preset in _FAMILIES.items() for var, opts in _VARIANTS.items() for rule, ropts in _RULES.items()},
     # re-ranking the 8B context embedding's candidates (semjoin.methods.rerank): Qwen3-Reranker sizes, or the shared LLM
     **{f"qwen3rerank_{size}{'_ctx' if ctx else ''}": ("semjoin.methods.rerank:Qwen3RerankMatcher",
                                                      {"model": f"Qwen/Qwen3-Reranker-{size.upper()}", "context": ctx})

@@ -1,11 +1,16 @@
-"""Embedding nearest neighbour (our first method): embed every source and target value with a Qwen3-Embedding model,
+"""Embedding nearest neighbour (our first method): embed every source and target value with an embedding model,
 rank the targets of each source value by cosine similarity, and output the nearest one.
 
-Text sent to the model (Qwen3-Embedding model card: queries get ``Instruct: {task}\\nQuery:{text}``, documents get
-no instruction):
-  * source value (the query):  ``Instruct: {instruction}\\nQuery:{body}``
-  * target value (the document): ``{body}``
-The instruction is the same in both variants; only ``body`` differs:
+Text sent to the model: the source value is the query, the target value the document, each written with the model
+family's own format (``query_format`` / ``doc_format``, set per family in the registry; ``{instruction}`` and
+``{body}`` are filled in):
+  * Qwen3-Embedding (default): query ``Instruct: {instruction}\nQuery:{body}``, document ``{body}`` (model card);
+  * Harrier-OSS-v1: query ``Instruct: {instruction}\nQuery: {body}`` (a space after ``Query:``), document ``{body}``;
+  * EmbeddingGemma 2: query ``task: search result | query: {body}``, document ``title: none | text: {body}``; or the
+    symmetric ``task: sentence similarity | query: {body}`` on both sides;
+  * Nomic / LightOn ModernBERT embedders: ``search_query: {body}`` / ``search_document: {body}``;
+  * gte-modernbert-base: ``{body}`` on both sides.
+The instruction is the same in every variant; only ``body`` differs:
   * ``context=False``: body is the value itself;
   * ``entity_type_only=True`` (and ``context=False``): ``Entity type: {entity_type}\nValue: {value}`` on both
     sides (the context layout without the column samples; added 2026-12-03);
@@ -18,6 +23,10 @@ The instruction is the same in both variants; only ``body`` differs:
 
     The samples are drawn at random with a fixed seed, once per column, so every value of a column shares them; a
     value never appears among its own column's samples (the next sampled value takes its place). No labels are used.
+
+The encoders (backend ``qwen3`` or ``st`` = sentence-transformers) live in semjoin.encoders. Embeddings come from the
+model in this process, or, with ``store_only``, from an embedding store written earlier by ``semjoin embed`` on a GPU
+(semjoin.embstore; the run then never encodes, and its cost record carries the stored encoding's GPU time).
 
 Which matches are output (``rule``; all label-free, all decided before any results were seen):
   * ``top1`` (default): the nearest target of every source value, no cutoff. Every source keeps its ``k`` nearest
@@ -33,11 +42,11 @@ Which matches are output (``rule``; all label-free, all decided before any resul
     average estimated precision is above ``autofj_precision_target`` (0.9), stopping once it falls below the target
     minus 0.05. Candidates and scores as in ``top1``; the nearest target is the same as in ``top1``.
     Distances: AutoFJ compares a match's distance with distances between reference values, which needs both measured
-    the same way. Query-side texts carry the instruction and reference values do not, which makes every
+    the same way. Query-side texts carry the instruction (or query prefix) and reference values do not, which makes every
     source-to-target distance 3-4x larger than target-to-target distances (canary, 2026-12-03: even
     '2011 Aegon Championships' -> '2011 AEGON Championships' is 0.32 apart, while that target's nearest other target is
     0.02 away), so no match ever reaches the target precision. So for this rule each source value is embedded a second
-    time exactly as a reference value would be (no instruction; with context, the reference column's context block),
+    time exactly as a reference value would be (the document format; with context, the reference column's context block),
     and both the match distances and the target-target distances are between reference-form embeddings.
 With a single target the ratio test does not apply: the match is not selected (ratio recorded as None, score 0).
 The AutoFJ estimate counts every target within 2*th exactly (all target-target distances of the matched targets),
@@ -45,12 +54,13 @@ as AutoFJ does. The evidence of each nearest candidate records ``margin`` (cosin
 nearest), ``ratio`` (d1/d2), and ``nbr_dists`` (distances from the nearest target to its ``n_nbr`` closest other
 targets; for reading only).
 
-The encoder follows the model card: left padding, the hidden state of the last token (the tokenizer appends
-``<|endoftext|>``; checked), L2-normalized. Inputs are never cut: a text longer than ``max_length`` tokens fails the
-task. Batches hold up to ``max_batch_tokens`` padded tokens (texts sorted by length); a batch that runs out of GPU
-memory is split in half and retried (counted in the stats), which does not change the results.
+The Qwen3 encoder follows the model card: left padding, the hidden state of the last token (the tokenizer appends
+``<|endoftext|>``; checked), L2-normalized; the sentence-transformers encoder runs the card's own pipeline and
+normalizes again (semjoin.encoders). Inputs are never cut: a text longer than ``max_length`` tokens fails the task.
+Batches hold up to ``max_batch_tokens`` padded tokens (texts sorted by length); a batch that runs out of GPU memory is
+split in half and retried (counted in the stats), which does not change the results.
 
-Reuse: embeddings depend only on the model, its precision and the exact texts, so the three rules of one model and
+Reuse: embeddings depend only on the encoder (backend, model, revision, precision) and the exact texts, so the three rules of one model and
 variant share them. Within one process (``semjoin run --method a --method b ...``), the embeddings of a task are kept
 after a run computes them, and a later run with the same model, precision and texts reuses them instead of encoding
 again. Its cost record then says so (``method.embeddings_reused``) and carries the seconds of the original encoding
@@ -72,14 +82,28 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
+from .. import embstore
+from .. import encoders as ENC
 from ..types import Match, MatchResult, ValueMatcher
 
 INSTRUCTION = "Given a value from a table column, retrieve the value from another column that refers to the same entity"
 
 
+QWEN3_QUERY_FORMAT = "Instruct: {instruction}\nQuery:{body}"
+
+
+def format_text(fmt: str, instruction: str, body: str) -> str:
+    """``fmt`` with ``{instruction}`` and then ``{body}`` filled in (plain replacement: values may contain braces)."""
+    f = fmt.replace("{instruction}", instruction)
+    if f.count("{body}") != 1:
+        raise ValueError(f"a text format needs exactly one {{body}}: {fmt!r}")
+    head, tail = f.split("{body}")
+    return head + body + tail
+
+
 def query_text(instruction: str, body: str) -> str:
-    """The model card's query format (newline between the parts, no space after ``Query:``)."""
-    return f"Instruct: {instruction}\nQuery:{body}"
+    """The Qwen3-Embedding model card's query format (newline between the parts, no space after ``Query:``)."""
+    return format_text(QWEN3_QUERY_FORMAT, instruction, body)
 
 
 def column_samples(values: Sequence[str], n: int, seed: int, key: str) -> list[str]:
@@ -106,149 +130,80 @@ def context_body(value: str, entity_type: str | None, own: Sequence[str], other:
 
 
 def source_as_reference_texts(source: Sequence[str], *, context: bool, entity_type: str | None,
-                              samples: dict[str, Any], n_own: int, n_other: int) -> list[str]:
-    """Each source value written exactly as a reference (target) value is written: no instruction; with context, the
-    reference column's context block (its own samples first, then the source column's)."""
+                              samples: dict[str, Any], n_own: int, n_other: int, doc_format: str = "{body}",
+                              instruction: str = "") -> list[str]:
+    """Each source value written exactly as a reference (target) value is written: the document format; with
+    context, the reference column's context block (its own samples first, then the source column's)."""
     if not context:
-        return list(source)
+        return [format_text(doc_format, instruction, s) for s in source]
     t_samp, s_samp = samples["target_samples"], samples["source_samples"]
-    return [context_body(s, entity_type, t_samp, s_samp, n_own, n_other) for s in source]
+    return [format_text(doc_format, instruction, context_body(s, entity_type, t_samp, s_samp, n_own, n_other))
+            for s in source]
 
 
 def build_texts(source: Sequence[str], target: Sequence[str], *, context: bool, instruction: str,
-                entity_type: str | None, n_own: int, n_other: int, seed: int,
-                task_key: str) -> tuple[list[str], list[str], dict[str, Any]]:
+                entity_type: str | None, n_own: int, n_other: int, seed: int, task_key: str,
+                query_format: str = QWEN3_QUERY_FORMAT,
+                doc_format: str = "{body}") -> tuple[list[str], list[str], dict[str, Any]]:
     """(source texts, target texts, the samples used)."""
+    q = lambda body: format_text(query_format, instruction, body)  # noqa: E731
+    d = lambda body: format_text(doc_format, instruction, body)  # noqa: E731
     if not context:
-        return [query_text(instruction, s) for s in source], list(target), {}
+        return [q(s) for s in source], [d(t) for t in target], {}
     s_samp = column_samples(source, max(n_own, n_other), seed, f"{task_key}:source")
     t_samp = column_samples(target, max(n_own, n_other), seed, f"{task_key}:target")
-    src = [query_text(instruction, context_body(s, entity_type, s_samp, t_samp, n_own, n_other)) for s in source]
-    tgt = [context_body(t, entity_type, t_samp, s_samp, n_own, n_other) for t in target]
+    src = [q(context_body(s, entity_type, s_samp, t_samp, n_own, n_other)) for s in source]
+    tgt = [d(context_body(t, entity_type, t_samp, s_samp, n_own, n_other)) for t in target]
     return src, tgt, {"source_samples": s_samp, "target_samples": t_samp}
 
 
-# ---- encoder -------------------------------------------------------------------------------------------------
-_MODELS: dict[tuple[str, str, str], Any] = {}
+# ---- encoder (semjoin.encoders; these wrappers keep one model per process and are what tests replace) ----------
+_MODELS: dict[tuple, Any] = {}
 _MODEL_LOCK = threading.Lock()
-_ENC_LOCKS: dict[str, threading.Lock] = {}  # one encoding at a time per device (tasks may run in threads)
+_ENC_LOCKS = ENC._ENC_LOCKS
+pick_device = ENC.pick_device
+run_batches = ENC.run_batches  # also used by the Qwen3 reranker
 
 
-def pick_device(device: str = "auto") -> str:
-    import torch
-
-    if device != "auto":
-        return device
-    if torch.cuda.is_available():
-        return "cuda:0"
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
-
-
-def load_model(model: str, device: str, dtype: str):
-    """(tokenizer, model, n_params, load_seconds, first_load_seconds); loaded once per process: load_seconds is 0
-    after the first call, first_load_seconds is always what that first load took."""
-    key = (model, device, dtype)
-    with _MODEL_LOCK:  # imports inside the lock: transformers' lazy imports are not thread-safe
-        import torch
-        from transformers import AutoModel, AutoTokenizer
-
+def load_model(model: str, device: str, dtype: str, revision: str | None = None):
+    """Qwen3 backend: (tokenizer, model, n_params, load_seconds, first_load_seconds); loaded once per process:
+    load_seconds is 0 after the first call, first_load_seconds is always what that first load took."""
+    key = ("qwen3", model, revision, device, dtype)
+    with _MODEL_LOCK:  # loads inside the lock: transformers' lazy imports are not thread-safe
         if key in _MODELS:
-            tok, mdl, n, first = _MODELS[key]
-            return tok, mdl, n, 0.0, first
-        t0 = time.time()
-        tok = AutoTokenizer.from_pretrained(model, padding_side="left")
-        import transformers
-
-        major, minor = (int(x) for x in transformers.__version__.split(".")[:2])
-        dkw = "dtype" if (major, minor) >= (4, 56) else "torch_dtype"  # renamed in transformers 4.56
-        mdl = AutoModel.from_pretrained(model, **{dkw: getattr(torch, dtype)}).to(device).eval()
-        n = sum(p.numel() for p in mdl.parameters())
-        first = time.time() - t0
-        _MODELS[key] = (tok, mdl, n, first)
+            tok, mdl, info = _MODELS[key]
+            return tok, mdl, info["n_params"], 0.0, info["load_seconds"]
+        tok, mdl, info = ENC.qwen3_load(model, device, dtype, revision)
+        _MODELS[key] = (tok, mdl, info)
         _ENC_LOCKS.setdefault(device, threading.Lock())
-        return tok, mdl, n, first, first
+        return tok, mdl, info["n_params"], info["load_seconds"], info["load_seconds"]
 
 
-def run_batches(ids: list[list[int]], *, pad_id: int, device: str, forward: Callable[[Any, Any], Any],
-                max_batch_tokens: int, max_batch_size: int):
-    """Run ``forward(input_ids, attention_mask) -> (batch, d) tensor`` over token-id lists in left-padded batches
-    (longest first, up to ``max_batch_tokens`` padded tokens), under the device's lock. A batch that runs out of GPU
-    memory is split in half and retried, which does not change the results. Returns (float32 numpy array in the
-    input order, stats). Shared by the embedding encoder and the Qwen3 reranker."""
-    import numpy as np
-    import torch
+def model_info(model: str, device: str, dtype: str, revision: str | None = None, backend: str = "qwen3") -> dict:
+    """The load info of a model this process loaded (n_params_no_embed, commit, ...); {} if unknown."""
+    v = _MODELS.get((backend, model, revision, device, dtype))
+    return dict(v[-1]) if v else {}
 
-    order = sorted(range(len(ids)), key=lambda i: -len(ids[i]))
-    out = None
-    n_batches = padded = n_oom = 0
-    lock = _ENC_LOCKS.setdefault(device, threading.Lock())
-    tw = time.time()
-    with lock, torch.inference_mode():
-        t0 = time.time()
-        b = 0
-        cap = max_batch_size  # lowered for the rest of the call after an out-of-memory split
-        while b < len(order):
-            L = len(ids[order[b]])  # longest first, so the first item sets the padded length
-            n = max(1, min(cap, max_batch_tokens // max(L, 1), len(order) - b))
-            idx = order[b:b + n]
-            inp = torch.full((len(idx), L), pad_id, dtype=torch.long)
-            att = torch.zeros((len(idx), L), dtype=torch.long)
-            for r, i in enumerate(idx):
-                x = ids[i]
-                inp[r, L - len(x):] = torch.tensor(x)
-                att[r, L - len(x):] = 1
-            try:
-                h = forward(inp.to(device), att.to(device))
-            except getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError):
-                if n == 1:
-                    raise
-                n_oom += 1
-                cap = max(1, n // 2)
-                del inp, att
-                torch.cuda.empty_cache()
-                continue
-            e = h.float().cpu().numpy()
-            if out is None:
-                out = np.zeros((len(ids), e.shape[1]), dtype=np.float32)
-            out[idx] = e
-            padded += L * len(idx)
-            n_batches += 1
-            b += n
-        if device.startswith("cuda"):
-            torch.cuda.synchronize(device)
-        secs = time.time() - t0
-    stats = {"n_texts": len(ids), "input_tokens": sum(len(x) for x in ids), "padded_tokens": padded,
-             "max_input_tokens": max((len(x) for x in ids), default=0), "n_batches": n_batches,
-             "encode_seconds": secs, "lock_wait_seconds": t0 - tw, "oom_splits": n_oom}
-    return out, stats
+
+def load_st(spec: "ENC.EncoderSpec", device: str):
+    """sentence-transformers backend: (Loaded, load_seconds, first_load_seconds), once per process."""
+    key = ("st", spec.model, spec.revision, device, spec.dtype, spec.config_kwargs)
+    with _MODEL_LOCK:
+        if key in _MODELS:
+            ld = _MODELS[key][0]
+            return ld, 0.0, ld.info["load_seconds"]
+        ld = ENC.load(spec, device)
+        _MODELS[key] = (ld, ld.info)
+        _MODELS[("st", spec.model, spec.revision, device, spec.dtype)] = (ld, ld.info)
+        _ENC_LOCKS.setdefault(device, threading.Lock())
+        return ld, ld.info["load_seconds"], ld.info["load_seconds"]
 
 
 def encode(tok, mdl, texts: Sequence[str], *, device: str, max_length: int, max_batch_tokens: int,
            max_batch_size: int):
-    """L2-normalized last-token embeddings (float32 numpy, one row per text) and stats."""
-    import torch
-
-    if not texts:
-        raise ValueError("nothing to encode")
-    end_id = tok.convert_tokens_to_ids("<|endoftext|>")
-    ids = tok(list(texts), add_special_tokens=True)["input_ids"]
-    for i, x in enumerate(ids):
-        if not x or x[-1] != end_id:  # the card's tokenizer appends it; add it if a tokenizer version does not
-            ids[i] = list(x) + [end_id]
-    too_long = [i for i, x in enumerate(ids) if len(x) > max_length]
-    if too_long:
-        raise ValueError(f"{len(too_long)} texts longer than max_length={max_length} tokens (e.g. "
-                         f"{len(ids[too_long[0]])} tokens); inputs are never cut: raise max_length")
-    pad_id = tok.pad_token_id if tok.pad_token_id is not None else end_id
-
-    def forward(inp, att):
-        h = mdl(input_ids=inp, attention_mask=att).last_hidden_state[:, -1]
-        return torch.nn.functional.normalize(h.float(), p=2, dim=1)
-
-    return run_batches(ids, pad_id=pad_id, device=device, forward=forward, max_batch_tokens=max_batch_tokens,
-                       max_batch_size=max_batch_size)
+    """Qwen3 backend: L2-normalized last-token embeddings (float32 numpy, one row per text) and stats."""
+    return ENC.qwen3_encode(tok, mdl, texts, device=device, max_length=max_length, max_batch_tokens=max_batch_tokens,
+                            max_batch_size=max_batch_size)
 
 
 # ---- reuse of embeddings within a process --------------------------------------------------------------------
@@ -387,7 +342,7 @@ of them, or at least all within 2 x the largest distance, so counts are exact). 
 
 
 class EmbedNNMatcher(ValueMatcher):
-    """Qwen3-Embedding nearest neighbour; see the module docstring."""
+    """Embedding nearest neighbour (Qwen3-Embedding and other families); see the module docstring."""
 
     name = "embed_nn"
     fingerprint_env = ()  # see ValueMatcher.fingerprint_env (no LLM calls; the model is a setting)
@@ -395,9 +350,14 @@ class EmbedNNMatcher(ValueMatcher):
     @dataclass
     class Config:
         model: str = "Qwen/Qwen3-Embedding-0.6B"
+        backend: str = "qwen3"            # qwen3 | st (sentence-transformers: the model card's own pipeline)
+        revision: str | None = None       # Hugging Face commit (pinned in the registry for the newer families)
+        query_format: str = QWEN3_QUERY_FORMAT  # source values; {instruction} and {body} filled in
+        doc_format: str = "{body}"        # target values, and the AutoFJ rule's reference-form source values
+        st_config_kwargs: dict | None = None  # st: model config overrides (EmbeddingGemma 2: text encoder only)
         context: bool = False             # True: entity type + column samples on both sides
         entity_type_only: bool = False    # entity type, no column samples, on both sides (when context is False)
-        instruction: str = INSTRUCTION    # the same in both variants
+        instruction: str = INSTRUCTION    # the same in every variant
         n_own_samples: int = 10           # samples from the value's own column (context only)
         n_other_samples: int = 10         # samples from the other column (context only)
         seed: int = 0
@@ -409,17 +369,111 @@ class EmbedNNMatcher(ValueMatcher):
         k: int = 5                        # candidates kept per source value (top1, autofj)
         n_nbr: int = 10                   # neighbour distances shown in the evidence (counts use all targets)
         device: str = "auto"              # auto = cuda > mps > cpu
-        dtype: str = "auto"               # auto = bfloat16 on cuda, float32 elsewhere
-        max_length: int = 8192            # longer inputs fail the task (never cut)
+        dtype: str = "auto"               # auto = bfloat16 on cuda, float32 elsewhere; explicit with a store
+        max_length: int = 8192            # longer inputs fail the task (never cut); st: also <= the model's own
         max_batch_tokens: int = 131072    # padded tokens per batch (the real limit; OOM splits the batch)
         max_batch_size: int = 16384       # texts per batch: only binds for very short texts
+        store: str | None = None          # embedding store (semjoin.embstore): read every embedding from it, never encode
 
     def __init__(self, config: "EmbedNNMatcher.Config | None" = None, *,
                  encoder: Callable[[list[str]], Any] | None = None):
         super().__init__(config or self.Config())
-        if self.config.rule not in ("top1", "ratio", "autofj"):
-            raise ValueError(f"rule must be top1, ratio or autofj, got {self.config.rule!r}")
+        c = self.config
+        if c.rule not in ("top1", "ratio", "autofj"):
+            raise ValueError(f"rule must be top1, ratio or autofj, got {c.rule!r}")
+        if c.backend not in ("qwen3", "st"):
+            raise ValueError(f"backend must be qwen3 or st, got {c.backend!r}")
+        format_text(c.query_format, "", "")  # one {body} each, or fail now
+        format_text(c.doc_format, "", "")
+        if c.store and c.dtype == "auto":
+            raise ValueError("with a store, set dtype explicitly (e.g. bfloat16): 'auto' depends on the machine, and "
+                             "a CPU job would look up float32 entries")
         self._encoder = encoder  # tests: texts -> L2-normalized float32 array; bypasses the model
+
+    # ---- what gets encoded (shared with `semjoin embed`, so the two can never build different texts) -----------
+    def encoder_spec(self, dtype: str | None = None) -> ENC.EncoderSpec:
+        c = self.config
+        return ENC.EncoderSpec(backend=c.backend, model=c.model, revision=c.revision, dtype=dtype or c.dtype,
+                               max_length=c.max_length,
+                               config_kwargs=tuple(sorted((c.st_config_kwargs or {}).items())),
+                               max_batch_tokens=c.max_batch_tokens, max_batch_size=c.max_batch_size)
+
+    def plan_texts(self, source: Sequence[str], target: Sequence[str], context: dict | None) -> dict[str, Any]:
+        """The texts this run embeds: source (queries), target (documents) and, for the AutoFJ rule, the source values
+        written as reference values (source_ref); plus the column samples used."""
+        c = self.config
+        ctx = context or {}
+        # entity type only = the context layout with no column samples ("Entity type: ...\nValue: ..."), both sides
+        use_ctx = c.context or c.entity_type_only
+        n_own, n_other = (c.n_own_samples, c.n_other_samples) if c.context else (0, 0)
+        src_t, tgt_t, samples = build_texts(source, target, context=use_ctx, instruction=c.instruction,
+                                            entity_type=ctx.get("entity_type"), n_own=n_own, n_other=n_other,
+                                            seed=c.seed, task_key=str(ctx.get("task") or ""),
+                                            query_format=c.query_format, doc_format=c.doc_format)
+        out = {"source": src_t, "target": tgt_t, "samples": samples}
+        if c.rule == "autofj":  # the source values once more, written as reference values (module docstring)
+            out["source_ref"] = source_as_reference_texts(source, context=use_ctx, entity_type=ctx.get("entity_type"),
+                                                          samples=samples, n_own=n_own, n_other=n_other,
+                                                          doc_format=c.doc_format, instruction=c.instruction)
+        return out
+
+    # ---- embeddings in this process ---------------------------------------------------------------------------
+    def _loader(self, device: str, dtype: str):
+        """(encode function texts -> (array, stats), n_params, load_seconds, first_load_seconds, load info)."""
+        c = self.config
+        if c.backend == "qwen3":
+            kw = dict(device=device, max_length=c.max_length, max_batch_tokens=c.max_batch_tokens,
+                      max_batch_size=c.max_batch_size)
+            args = (c.model, device, dtype) if c.revision is None else (c.model, device, dtype, c.revision)
+            tok, mdl, n_params, load_s, first = load_model(*args)
+            return (lambda texts: encode(tok, mdl, texts, **kw)), n_params, load_s, first, \
+                model_info(c.model, device, dtype, c.revision)
+        ld, load_s, first = load_st(self.encoder_spec(dtype), device)
+        return ld.encode, ld.info["n_params"], load_s, first, ld.info
+
+    # ---- embeddings from the store ----------------------------------------------------------------------------
+    def _from_store(self, plan: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """({role: array}, cost record) for every text set of ``plan``, read from the store; fails if any is missing
+        or broken. The cost record carries the stored encoding's GPU time as reused work (standalone cost)."""
+        c = self.config
+        spec = self.encoder_spec()
+        ev = ENC.encoder_version(spec)
+        arrs, recs, keys = {}, {}, {}
+        for role in ("source", "target", "source_ref"):
+            if role not in plan:
+                continue
+            texts = plan[role]
+            k = embstore.key(spec, ev, texts)
+            got = embstore.get(c.store, spec, k, len(texts))
+            if got is None:
+                raise ValueError(f"embedding not in the store {c.store}: {role}, {len(texts)} texts, model {c.model}, "
+                                 f"key {k} (encoder version {ev}; entries made by other encoding code or libraries "
+                                 f"are never used): run `semjoin embed` for this run first")
+            arrs[role], recs[role], keys[role] = got[0], got[1], k
+        r0 = recs["source"]
+        st = [recs[r]["stats"] for r in recs]
+        tokens = sum(x["input_tokens"] for x in st)
+        enc_s = sum(x["encode_seconds"] for x in st)
+        n, n0 = r0.get("n_params"), r0.get("n_params_no_embed")
+        cost = {"local_model": c.model, "local_model_params": n, "local_model_params_no_embed": n0,
+                "local_model_flops": 2 * n * tokens if n else None,
+                "local_model_flops_no_embed": 2 * n0 * tokens if n0 else None,
+                "local_model_input_tokens": tokens,
+                "local_model_padded_tokens": sum(x["padded_tokens"] for x in st),
+                "local_model_seconds": enc_s, "local_model_load_seconds": 0.0,
+                "store_model_load_seconds": r0.get("model_load_seconds"),
+                "store_model_load_concurrent": r0.get("model_load_concurrent"),
+                "device": r0.get("device"), "gpu_name": r0.get("gpu_name"), "dtype": c.dtype,
+                "gpu_peak_allocated_mib_device_process": r0.get("gpu_peak_allocated_mib"),
+                "embeddings_reused": True, "from_store": True, "reused_encode_seconds": enc_s, "_commit": r0.get("commit"),
+                "reused_from": {"store": c.store, "keys": keys, "job": r0.get("job"), "host": r0.get("host")},
+                "note": "embeddings read from the embedding store (semjoin embed): local_model_* are the stored "
+                        "encoding's numbers, this run's own times are not compute times; the model load is in "
+                        "store_model_load_seconds, measured while other models loaded"}
+        if "source_ref" in recs:
+            cost["autofj_source_as_reference_seconds"] = recs["source_ref"]["stats"]["encode_seconds"]
+            cost["autofj_source_as_reference_tokens"] = recs["source_ref"]["stats"]["input_tokens"]
+        return arrs, cost
 
     def match(self, source: Sequence[str], target: Sequence[str], *, examples=None, context=None) -> MatchResult:
         c = self.config
@@ -428,28 +482,32 @@ class EmbedNNMatcher(ValueMatcher):
         if not source or not target:  # nothing to match: an empty result, as the other methods return
             return MatchResult([], {"model": c.model, "context": c.context, "rule": c.rule, "n_sources": len(source),
                                     "n_targets": len(target), "warnings": ["empty source or target column"]})
-        # entity type only = the context layout with no column samples ("Entity type: ...\nValue: ..."), both sides
-        use_ctx = c.context or c.entity_type_only
-        n_own, n_other = (c.n_own_samples, c.n_other_samples) if c.context else (0, 0)
-        src_t, tgt_t, samples = build_texts(source, target, context=use_ctx, instruction=c.instruction,
-                                            entity_type=ctx.get("entity_type"), n_own=n_own, n_other=n_other,
-                                            seed=c.seed, task_key=str(ctx.get("task") or ""))
-        meta: dict[str, Any] = {"model": c.model, "context": c.context, "entity_type_only": c.entity_type_only,
-                                "instruction": c.instruction,
+        plan = self.plan_texts(source, target, ctx)
+        src_t, tgt_t, samples = plan["source"], plan["target"], plan["samples"]
+        meta: dict[str, Any] = {"model": c.model, "backend": c.backend, "revision": c.revision,
+                                "context": c.context, "entity_type_only": c.entity_type_only,
+                                "instruction": c.instruction, "query_format": c.query_format,
+                                "doc_format": c.doc_format,
                                 "example_source_text": src_t[0] if src_t else None,
                                 "example_target_text": tgt_t[0] if tgt_t else None, **samples}
+        S_ref = None
         if self._encoder is not None:
             S, T = self._encoder(src_t), self._encoder(tgt_t)
+            if "source_ref" in plan:
+                S_ref = self._encoder(plan["source_ref"])
+        elif c.store:
+            arrs, meta["cost"] = self._from_store(plan)
+            S, T, S_ref = arrs["source"], arrs["target"], arrs.get("source_ref")
+            meta.update(device=meta["cost"]["device"], dtype=c.dtype, load_seconds=0.0, from_store=c.store,
+                        store_keys=meta["cost"]["reused_from"]["keys"], model_commit=meta["cost"].pop("_commit"))
         else:
             import torch
 
             device = pick_device(c.device)
             dtype = c.dtype if c.dtype != "auto" else ("bfloat16" if device.startswith("cuda") else "float32")
-            kw = dict(device=device, max_length=c.max_length, max_batch_tokens=c.max_batch_tokens,
-                      max_batch_size=c.max_batch_size)
-            key = (c.model, dtype, _texts_key(src_t), _texts_key(tgt_t))
+            key = (c.backend, c.model, c.revision, dtype, _texts_key(src_t), _texts_key(tgt_t))
             hit = cache_get(key)
-            if hit is not None:  # the same model, precision and texts were encoded by an earlier run in this process
+            if hit is not None:  # the same encoder and texts were encoded by an earlier run in this process
                 S, T = hit["S"], hit["T"]
                 meta.update(device=device, dtype=dtype, load_seconds=0.0, encode_source=hit["ss"],
                             encode_target=hit["ts"], embeddings_reused_from=hit["origin"])
@@ -460,42 +518,44 @@ class EmbedNNMatcher(ValueMatcher):
                                         "local_model_* numbers are that computation's, this run's own times are "
                                         "not compute times"}
             else:
-                tok, mdl, n_params, load_s, first_load = load_model(c.model, device, dtype)
-                S, ss = encode(tok, mdl, src_t, **kw)
-                T, ts = encode(tok, mdl, tgt_t, **kw)
+                enc, n_params, load_s, first_load, info = self._loader(device, dtype)
+                S, ss = enc(src_t)
+                T, ts = enc(tgt_t)
                 tokens = ss["input_tokens"] + ts["input_tokens"]
+                n0 = info.get("n_params_no_embed")
                 gpu_peak = torch.cuda.max_memory_allocated(device) / 2**20 if device.startswith("cuda") else None
-                meta.update(device=device, dtype=dtype, load_seconds=load_s, encode_source=ss, encode_target=ts)
+                meta.update(device=device, dtype=dtype, load_seconds=load_s, encode_source=ss, encode_target=ts,
+                            model_commit=info.get("commit"))
                 meta["cost"] = {"local_model": c.model, "local_model_params": n_params,
+                                "local_model_params_no_embed": n0,
                                 "local_model_flops": 2 * n_params * tokens,  # forward pass only, padding excluded
+                                "local_model_flops_no_embed": 2 * n0 * tokens if n0 else None,
                                 "local_model_input_tokens": tokens,
                                 "local_model_padded_tokens": ss["padded_tokens"] + ts["padded_tokens"],
                                 "local_model_seconds": ss["encode_seconds"] + ts["encode_seconds"],
                                 "local_model_load_seconds": load_s, "model_first_load_seconds": first_load,
                                 "device": device, "dtype": dtype,
+                                "gpu_name": torch.cuda.get_device_name(device) if device.startswith("cuda") else None,
                                 "gpu_peak_allocated_mib_device_process": gpu_peak,
                                 "note": "local_model_load_seconds is paid by the first task in each process only; "
                                         "model_first_load_seconds is that load, recorded by every task"}
                 origin = {"rule": c.rule, "task": ctx.get("task"), "model": c.model, "context": c.context}
                 cache_put(key, {"S": S, "T": T, "ss": ss, "ts": ts, "cost": dict(meta["cost"]), "origin": origin})
-        S_ref = None
-        if c.rule == "autofj":  # the source values once more, written as reference values (module docstring)
-            ref_t = source_as_reference_texts(source, context=use_ctx, entity_type=ctx.get("entity_type"),
-                                              samples=samples, n_own=n_own, n_other=n_other)
-            meta["example_source_as_reference_text"] = ref_t[0]
-            if self._encoder is not None:
-                S_ref = self._encoder(ref_t)
-            else:
-                tok, mdl, n_params, _, _ = load_model(c.model, device, dtype)
-                S_ref, rs = encode(tok, mdl, ref_t, **kw)
+            if "source_ref" in plan:
+                enc, n_params, _, _, info = self._loader(device, dtype)
+                S_ref, rs = enc(plan["source_ref"])
                 meta["encode_source_as_reference"] = rs
                 co = meta["cost"]
                 co["local_model_flops"] += 2 * n_params * rs["input_tokens"]
+                if co.get("local_model_flops_no_embed") is not None:
+                    co["local_model_flops_no_embed"] += 2 * co["local_model_params_no_embed"] * rs["input_tokens"]
                 co["local_model_input_tokens"] += rs["input_tokens"]
                 co["local_model_padded_tokens"] += rs["padded_tokens"]
                 co["local_model_seconds"] += rs["encode_seconds"]
                 co["autofj_source_as_reference_seconds"] = rs["encode_seconds"]
                 co["autofj_source_as_reference_tokens"] = rs["input_tokens"]
+        if "source_ref" in plan:
+            meta["example_source_as_reference_text"] = plan["source_ref"][0]
         tm = time.time()
         tops, nbrs, nbrs_all = nearest(S, T, max(c.k, 2), c.n_nbr)  # the second nearest is needed for the ratio
         d1 = [1.0 - cand[0][1] for cand in tops]
@@ -510,7 +570,7 @@ class EmbedNNMatcher(ValueMatcher):
             d_ref = (1.0 - (S_ref * T[best_j]).sum(axis=1).astype(np.float64)).tolist()
             keep, info = autofj_select(d_ref, nbrs_all, target=c.autofj_precision_target, patience=c.autofj_patience,
                                        n_thresholds=c.autofj_n_thresholds)
-            meta["autofj"] = {**info, "distance": "source value embedded as a reference value (no instruction; "
+            meta["autofj"] = {**info, "distance": "source value embedded as a reference value (document format; "
                                                   "reference-column context) to its nearest target"}
         elif c.rule == "ratio":
             keep = {i for i, x in enumerate(ratio) if x is not None and x <= c.ratio_max}

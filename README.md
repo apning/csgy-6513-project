@@ -85,6 +85,11 @@ MODEL=Qwen/Qwen3.8-Flash-Next-FP8 sbatch -A <account> ../code/scripts/torch/setu
 - `embed_run.sbatch`: our embedding methods on one GPU (no LLM server): one process per model size, its 6 runs
   one after another (default: all 18 runs).
 - `setup_env.sbatch` takes several space-separated models in `MODEL`; `MODELS_ONLY=1` only downloads them.
+- Embedding runs with the GPU only encoding (keeps a B200 busy): `embed_prep.sbatch` (CPU: installs
+  sentence-transformers with the venv pinned, downloads `MODELS="repo@commit ..."`, runs the model checks in float32
+  and tokenizes every text: lengths against each model's limit, token totals), then `embed_store.sbatch` (GPU:
+  `semjoin embed` writes every embedding the runs need to an embedding store), then `store_run.sbatch` (CPU: the runs,
+  reading the store; one process per line of the runs file). The runs files list run names, one model group per line.
 
 Example (shared LLM Qwen3.8-Flash-Next, official FP8 build on 2 B200s):
 
@@ -99,17 +104,31 @@ Runs resume: a finished task is skipped if its settings and model are unchanged,
 
 ## Our methods
 
-`semjoin.methods.embed` (`embed_nn`): embed every value with a Qwen3-Embedding model and output each source value's
-nearest target by cosine similarity; the top 5 candidates are kept with their scores. Two variants: no context (a
-generic instruction on the source side, as the model card recommends) and context (each value, on both sides, embedded
-together with the entity type and 10 sample values from each column). Three label-free rules for which matches are
+`semjoin.methods.embed` (`embed_nn`): embed every value with an embedding model and output each source value's
+nearest target by cosine similarity; the top 5 candidates are kept with their scores. Three variants: no context (a
+generic instruction on the source side, as the model card recommends), entity type only (`_ent`: the entity type and the
+value, on both sides) and context (`_ctx`: each value, on both sides, embedded together with the entity type and 10
+sample values from each column). Three label-free rules for which matches are
 output: `top1` (the nearest target, no cutoff), `ratio` (the ratio test: nearest distance at most 0.8 x the second
 nearest) and `autofj` (AutoFJ's own threshold choice, precision target 0.9, with the embedding distance; tested
-against AutoFJ's code). Registered runs: `qwen3emb_<0.6b|4b|8b>[_ctx][_ratio|_autofj]` (18). Several runs in one
+against AutoFJ's code). Registered runs: `qwen3emb_<0.6b|4b|8b>[_ent|_ctx][_ratio|_autofj|_k100]` (`_k100`: top1
+keeping 100 candidates). Other model families, each with its model card's text format and a pinned Hugging Face commit
+(`registry.py`), through sentence-transformers (the cards' own pooling and normalization; inputs are never cut):
+`harrier_<270m|0.6b|27b>` (Harrier-OSS-v1), `egemma2` / `egemma2sym` (EmbeddingGemma 2, retrieval prompts or the
+symmetric similarity prompt), `mbert_base` / `mbert_large` (Nomic and LightOn ModernBERT embedders), `gtembert_base`
+(gte-modernbert-base), each `[_ent|_ctx][_ratio|_autofj|_k100]`. Several runs in one
 process (`semjoin run --method a --method b ...`) load the model once, and runs with the same model and texts reuse
 the embeddings (the rules of a variant): the reusing run's cost record says so, and `semjoin compare --cost` marks its
 GPU-hours and dollars `*` = standalone (the reused GPU work added back). On torch: `scripts/torch/embed_run.sbatch` (weights first:
 `MODELS_ONLY=1 MODEL="Qwen/Qwen3-Embedding-0.6B Qwen/Qwen3-Embedding-4B Qwen/Qwen3-Embedding-8B" sbatch ... setup_env.sbatch`).
+
+Embedding store (`semjoin embed`, `semjoin.embstore`): encode once on a GPU, run the rules later on CPUs.
+`semjoin embed --runs @runs.txt --tasks all --store <dir> --device cuda` builds exactly the texts the runs would build
+(the matcher's own function) and writes their embeddings, keyed by the encoder settings, a hash of the encoding code
+and library versions, and a hash of the texts (so a changed prompt or encoder fix never reuses an old entry). It checks
+each model against its card first (`semjoin.embed_checks`; saved under `<dir>/_checks`). Then
+`semjoin run --method <run> --set store=<dir> --set dtype=bfloat16` reads the store and never encodes; its cost record
+carries the stored encoding's GPU time. `semjoin embed --check-only` reports which entries are complete.
 
 `semjoin.methods.rerank`: a second stage on an embedding run's candidates (keep enough of them: `--set k=100` on the
 embedding run). `qwen3rerank_<0.6b|4b|8b>[_ctx]`: Qwen3-Reranker scores each (source, candidate) pair, P(yes), with
