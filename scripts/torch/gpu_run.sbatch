@@ -11,6 +11,11 @@
 # tasks are spread over all of them). The watchdog stops the job after 15-25 min without progress, or if vLLM dies.
 # Methods run one after another (SEQUENTIAL=1, default) so each method's time, GPU-hours and server token counts are
 # its own (cost metrics, docs/baselines-plan.md 2.6); SEQUENTIAL=0 runs them all at once.
+# Canary first, in one job: list a method twice, METHODS="m:TaskA,TaskB m" (the second entry skips the finished
+# tasks), and set GATE_CMD to a command that checks the first entry's results (e.g. scripts/rerank_gate.py; it sees
+# $OUT). If it fails the job stops before the second entry. SEQUENTIAL=1 only.
+# A model that needs another vLLM: VLLM_BIN=<absolute path of that venv's vllm> serves it from there (this venv
+# still runs the methods). READY_MIN: minutes allowed for the server to become ready (default 15).
 # A utilization log (every UTIL_EVERY seconds) goes to $SEMJOIN_LOGS/<jobid>.gpu_util.csv; the server's settings to
 # $OUT/server-<jobid>.json. Each run tag gets its own LLM cache files, so a new run tag computes every answer.
 # Slurm account: not set here. Pass -A <account> on the sbatch command line (or export SBATCH_ACCOUNT); on torch
@@ -41,6 +46,9 @@ GPU_MEM=${GPU_MEM:-0.80}               # leave room on the GPU for DTT's ByT5
 TASK_WORKERS=${TASK_WORKERS:-8}         # tasks in flight per method
 SEQUENTIAL=${SEQUENTIAL:-1}             # 1 = one method at a time (clean per-method cost)
 UTIL_EVERY=${UTIL_EVERY:-15}            # seconds between GPU utilization readings
+VLLM_BIN=${VLLM_BIN:-vllm}              # an absolute path: another venv's vllm (the server only)
+READY_MIN=${READY_MIN:-15}              # minutes allowed for weights + compile
+GATE_CMD=${GATE_CMD:-}                  # run after the first METHODS entry; a failure stops the job
 export SEMJOIN_LLM_CONCURRENCY=${SEMJOIN_LLM_CONCURRENCY:-128}
 [[ $RUN_TAG =~ ^[A-Za-z0-9._-]+$ && $RUN_TAG != .* ]] || { echo "[job] bad RUN_TAG '$RUN_TAG'"; exit 2; }
 [ -n "${METHODS// }" ] || { echo "[job] no METHODS"; exit 2; }
@@ -83,21 +91,27 @@ TP=${TP:-$(nvidia-smi -L | wc -l)}
 read -ra EXTRA <<< "${EXTRA_VLLM_ARGS:-}"   # space-separated; arguments containing spaces are not supported
 VLLM_LOG="$SEMJOIN_LOGS/${SLURM_JOB_ID:-local}.vllm.log"
 T_LAUNCH=$(date +%s)
-vllm serve "$MODEL" --host 127.0.0.1 --port "$PORT" --max-model-len "$MAX_MODEL_LEN" --gpu-memory-utilization "$GPU_MEM" \
+SERVE=("$VLLM_BIN")   # another venv's server must not see this venv or the frozen code
+[[ "$VLLM_BIN" == /* ]] && SERVE=(env -u VIRTUAL_ENV -u PYTHONPATH PATH="$(dirname "$VLLM_BIN"):$PATH" "$VLLM_BIN")
+"${SERVE[@]}" serve "$MODEL" --host 127.0.0.1 --port "$PORT" --max-model-len "$MAX_MODEL_LEN" --gpu-memory-utilization "$GPU_MEM" \
   --tensor-parallel-size "$TP" --served-model-name "$MODEL" "${EXTRA[@]}" > "$SEMJOIN_LOGS/${SLURM_JOB_ID:-local}.vllm.log" 2>&1 9>&- &
 VLLM_PID=$!
-for i in $(seq 1 180); do   # up to 15 min for weights + compile
+for i in $(seq 1 $((READY_MIN * 12))); do   # weights + compile
   curl -sf --max-time 10 "http://127.0.0.1:$PORT/health" >/dev/null && break
   kill -0 "$VLLM_PID" 2>/dev/null || { echo "[job] vLLM died; see vllm.log"; tail -50 "$SEMJOIN_LOGS/${SLURM_JOB_ID:-local}.vllm.log"; exit 1; }
   sleep 5
 done
-curl -sf --max-time 10 "http://127.0.0.1:$PORT/health" >/dev/null || { echo "[job] vLLM not ready after 15 min"; exit 1; }
+curl -sf --max-time 10 "http://127.0.0.1:$PORT/health" >/dev/null || { echo "[job] vLLM not ready after $READY_MIN min"; exit 1; }
 curl -sf --max-time 30 "http://127.0.0.1:$PORT/v1/models" | grep -q . || { echo "[job] vLLM answers /health but not /v1/models"; exit 1; }
 echo "[job] vLLM ready $(date -Is)"
 T_READY=$(date +%s)
 
 # the server's settings, for the cost records (semjoin.cost reads $SEMJOIN_SERVER_INFO)
 export SEMJOIN_SERVER_INFO="$OUT/server-${SLURM_JOB_ID:-local}.json"
+SERVER_VERSION=$(curl -sf --max-time 30 "http://127.0.0.1:$PORT/version" | python -c "import json,sys; print(json.load(sys.stdin)['version'])")
+echo "[job] server: vLLM ${SERVER_VERSION:-unknown} ($VLLM_BIN)"
+grep -m1 -o "speculative_config=[^,]*" "$VLLM_LOG"; grep -m1 -o "reasoning_parser='[^']*'" "$VLLM_LOG"
+SERVER_VERSION="$SERVER_VERSION" VLLM_BIN="$VLLM_BIN" \
 MODEL="$MODEL" TP="$TP" MAX_MODEL_LEN="$MAX_MODEL_LEN" GPU_MEM="$GPU_MEM" STARTUP_S=$((T_READY - T_LAUNCH)) \
   EXTRA_VLLM_ARGS="${EXTRA_VLLM_ARGS:-}" VLLM_LOG="$VLLM_LOG" python - > "$SEMJOIN_SERVER_INFO" <<'PY'
 import json, os, re
@@ -106,7 +120,8 @@ e = os.environ
 log = open(e["VLLM_LOG"], errors="replace").read().splitlines()
 keep = [l.strip() for l in log if re.search(r"Model loading took|KV cache|Maximum concurrency|weights took|quantiz",
                                             l, re.I)][:20]
-print(json.dumps({"model": e["MODEL"], "server": "vllm", "vllm_version": version("vllm"),
+print(json.dumps({"model": e["MODEL"], "server": "vllm", "vllm_version": e["SERVER_VERSION"] or version("vllm"),
+                  "vllm_bin": e["VLLM_BIN"],
                   "tensor_parallel": int(e["TP"]), "max_model_len": int(e["MAX_MODEL_LEN"]),
                   "gpu_memory_utilization": float(e["GPU_MEM"]), "extra_args": e["EXTRA_VLLM_ARGS"],
                   "startup_seconds": int(e["STARTUP_S"]), "log_lines": keep}, indent=1))
@@ -171,6 +186,14 @@ for entry in $METHODS; do
     wait $! || FAIL=1
     RUN_PIDS=()   # finished: its PID may be reused, so the stop trap must not signal it
     echo "[job] $m done $(date -Is)"
+    if [ -n "$GATE_CMD" ]; then   # after the first entry (the canary tasks) only
+      if OUT="$OUT" bash -c "$GATE_CMD" > "$OUT/gate-${SLURM_JOB_ID:-local}.txt" 2>&1; then
+        cat "$OUT/gate-${SLURM_JOB_ID:-local}.txt"
+      else
+        cat "$OUT/gate-${SLURM_JOB_ID:-local}.txt"; echo "[job] gate FAILED: stopping before the remaining tasks"; exit 1
+      fi
+      GATE_CMD=""
+    fi
   else
     PIDS+=($!)
   fi

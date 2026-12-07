@@ -94,6 +94,10 @@ METHODS: dict[str, tuple[str | type, dict[str, Any]]] = {
        for size in ("0.6b", "4b", "8b")},  # _ent: entity type only, no column samples
     "llm_rerank": ("semjoin.methods.rerank:LLMRerankMatcher", {}),
     "llm_rerank_ent": ("semjoin.methods.rerank:LLMRerankMatcher", {"entity_type": True}),
+    "llm_rerank_ent_letters": ("semjoin.methods.rerank:LLMRerankMatcher", {"entity_type": True, "letters_only": True}),
+    # Inkling 2 (2026-12-06): its reply starts at an answer message (no thinking message), answer forced to a letter
+    "llm_rerank_ent_inkling": ("semjoin.methods.rerank:LLMRerankMatcher",
+                               {"entity_type": True, "letters_only": True, "prefill": "<|message_model|><|content_text|>"}),
     "llm_rerank_ctx": ("semjoin.methods.rerank:LLMRerankMatcher", {"context": True}),
 }
 

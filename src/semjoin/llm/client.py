@@ -165,6 +165,25 @@ class LLMClient:
             ids = ids[0]
         return len(ids)
 
+    def tokenize_chat(self, messages: Sequence[dict[str, str]]) -> list[int]:
+        """Token ids of a chat prompt as the SERVER renders it (its chat template, this client's
+        chat_template_kwargs, generation prompt added): vLLM's /tokenize."""
+        kw = dict((self.extra_body or {}).get("chat_template_kwargs") or {})
+        return self._post_tokenize({"model": self.model, "messages": list(messages), "chat_template_kwargs": kw,
+                                    "add_generation_prompt": True})
+
+    def tokenize_text(self, text: str) -> list[int]:
+        """Token ids of plain text under the server's tokenizer, without special tokens added (vLLM's /tokenize)."""
+        return self._post_tokenize({"model": self.model, "prompt": text, "add_special_tokens": False})
+
+    def _post_tokenize(self, body: dict[str, Any]) -> list[int]:
+        import urllib.request
+
+        url = self.base_url.rstrip("/").removesuffix("/v1") + "/tokenize"
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return list(json.loads(r.read())["tokens"])
+
     def max_model_len(self) -> int:
         """Context window of the served model, as reported by vLLM's /v1/models."""
         if self._max_model_len is None and os.environ.get("SEMJOIN_LLM_MAX_MODEL_LEN"):
@@ -283,6 +302,10 @@ class FakeLLM(LLMClient):
         self.requests: list[dict[str, Any]] = []
         self._req_lock = threading.Lock()
 
+    def _post_tokenize(self, body: dict[str, Any]) -> list[int]:
+        text = body.get("prompt") if "prompt" in body else "\n".join(m["content"] for m in body["messages"])
+        return [len(w) for w in text.split()] or [0]
+
     def _call(self, req: dict[str, Any]) -> LLMResponse:
         with self._req_lock:
             self.requests.append(req)
@@ -298,8 +321,8 @@ class FakeLLM(LLMClient):
         if finish == "length":
             text = self._tok.decode_prefix(text, mt)
             n_out = mt
-        return LLMResponse(text=text, finish_reason=finish, prompt_tokens=self.count_tokens(prompt),
-                           completion_tokens=n_out)
+        n_in = len(prompt) if isinstance(prompt, list) else self.count_tokens(prompt)  # token ids or text
+        return LLMResponse(text=text, finish_reason=finish, prompt_tokens=n_in, completion_tokens=n_out)
 
     def count_chat_tokens(self, messages: Sequence[dict[str, str]]) -> int:
         return sum(self.count_tokens(m["content"]) + 4 for m in messages) + 2

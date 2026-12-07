@@ -333,6 +333,12 @@ class LLMRerankMatcher(ValueMatcher):
         model: str | None = None          # default: $SEMJOIN_LLM_MODEL
         max_tokens: int | None = None     # None: no cap (the server allows the model's full remaining context)
         top_logprobs: int = 32            # first-token probabilities requested (>= k + 1; vLLM needs --max-logprobs >= this)
+        letters_only: bool = False        # the server may only answer one option letter (vLLM structured outputs,
+                                          # "choice"); vLLM applies it before reporting logprobs, so the option
+                                          # probabilities are renormalized over the letters
+        prefill: str | None = None        # text that starts the model's reply (e.g. Inkling 2's answer-message
+                                          # header, which skips its thinking message): the prompt goes to the
+                                          # completions endpoint as the server's rendered chat prompt + this text
 
     def __init__(self, config: "LLMRerankMatcher.Config | None" = None, *, client=None):
         super().__init__(config or self.Config())
@@ -360,7 +366,21 @@ class LLMRerankMatcher(ValueMatcher):
         # letters are not pushed out of the top list by non-letter tokens)
         reqs = [{"messages": [{"role": "user", "content": p}], "max_tokens": c.max_tokens, "temperature": 0.0,
                  "logprobs": c.top_logprobs, "seed": c.seed} for p in prompts]
-        resps = cl.chat_many(reqs)
+        if c.prefill:  # rendered by the server itself (its template), then the reply's start appended
+            from concurrent.futures import ThreadPoolExecutor
+
+            pre = cl.tokenize_text(c.prefill)
+            with ThreadPoolExecutor(max_workers=min(cl.concurrency, len(prompts))) as ex:
+                ids = list(ex.map(lambda p: cl.tokenize_chat([{"role": "user", "content": p}]), prompts))
+            ctx_len = cl.max_model_len() if c.max_tokens is None else None
+            # the completions endpoint reads max_tokens None as 16: no cap = the rest of the context
+            reqs = [{"prompt": x + pre, "max_tokens": c.max_tokens if c.max_tokens is not None else ctx_len - len(x + pre),
+                     "temperature": 0.0, "logprobs": c.top_logprobs, "seed": c.seed} for x in ids]
+        if c.letters_only:  # added only when set, so the requests (and cache keys) of other runs are unchanged
+            for r, s in zip(reqs, source):
+                labs, none = labels(len(cands[s]))
+                r["extra"] = {"structured_outputs": {"choice": labs + [none]}}
+        resps = cl.complete_many(reqs) if c.prefill else cl.chat_many(reqs)
         ms: list[Match] = []
         n_none = n_bad = n_no_lp = n_missing = 0
         answers = []

@@ -245,3 +245,21 @@ def test_entity_type_only_gives_the_type_without_column_samples(cand_run):
     from semjoin.registry import build
     assert build("qwen3rerank_8b_ent").config.entity_type and not build("qwen3rerank_8b_ent").config.context
     assert build("llm_rerank_ent").config.entity_type
+    assert "extra" not in cl.requests[0]  # letters_only off: requests (and cache keys) as before
+    cl = FakeLLM(lambda req: "A")
+    R.LLMRerankMatcher(R.LLMRerankMatcher.Config(candidates="cands", k=2, entity_type=True, letters_only=True),
+                       client=cl).match(t.source, t.target, context=t.context)
+    assert cl.requests[0]["extra_body"]["structured_outputs"] == {"choice": ["A", "B", "C"]}  # k=2: C = none
+    assert cl.requests[0]["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}  # default kept
+    assert build("llm_rerank_ent_letters").config.letters_only and build("llm_rerank_ent_letters").config.entity_type
+    cl = FakeLLM(lambda req: "B")
+    r = R.LLMRerankMatcher(R.LLMRerankMatcher.Config(candidates="cands", k=2, entity_type=True, letters_only=True,
+                                                     prefill="<|x|> start"), client=cl).match(
+        t.source, t.target, context=t.context)
+    req = cl.requests[0]
+    assert req["kind"] == "completion" and isinstance(req["prompt"], list)
+    assert req["prompt"][-2:] == [5, 5]  # the prefill's tokens come last ("<|x|>", "start")
+    assert req["max_tokens"] == 32768 - len(req["prompt"])  # no cap: the rest of the context
+    assert req["extra_body"]["structured_outputs"] == {"choice": ["A", "B", "C"]}
+    assert sum(m.selected for m in r.matches) == len(t.source)  # "B" read as the second candidate
+    assert build("llm_rerank_ent_inkling").config.prefill == "<|message_model|><|content_text|>"
